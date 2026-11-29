@@ -35,8 +35,9 @@ from ablagent.adapters.exl3_blockfp8.dwm_edit import (
 )
 from ablagent.adapters.exl3_blockfp8.fp8_codec import (
     BLOCK_SIZE,
-    read_block_fp8_tensor,
+    read_block_fp8_tensor_from_file,
     read_safetensors_header,
+    read_safetensors_header_from_file,
     sha256_file,
 )
 
@@ -210,12 +211,15 @@ class Inkling2LoopCaptureSession:
         self._visits[layer_idx] = visit + 1
 
     def __enter__(self) -> Inkling2LoopCaptureSession:
+        if self._originals:
+            raise RuntimeError(
+                "Inkling2LoopCaptureSession is already entered; re-entry is not supported"
+            )
         wrapper_cls = _make_hook_wrapper_class()
         layers = self.lm.layers
         if len(layers) != self.physical_layers:
             raise ValueError(f"expected {self.physical_layers} layers, got {len(layers)}")
 
-        self._originals.clear()
         try:
             for layer_idx, layer in enumerate(layers):
                 # 1. attention_writer: self_attn.o_proj output (2304-dim, before post-attn conv)
@@ -613,21 +617,32 @@ def hot_swap_wo_ud_from_pack(
             )
 
     dense_path = pack_dir / "dense-00001.safetensors"
-    hdr, data_start = read_safetensors_header(dense_path)
     prepared: list[tuple[Any, Any]] = []
-    for layer_idx in layer_list:
-        w_key = f"model.llm.layers.{layer_idx}.attn.wo_ud.weight"
-        w_f32, _, _ = read_block_fp8_tensor(
-            dense_path, w_key, header=hdr, data_start=data_start, out_dtype=np.float32
-        )
-        o_proj = lm_layers[layer_idx].self_attn.o_proj
-        cur_shape = tuple(int(d) for d in o_proj.weight.shape)
-        if tuple(w_f32.shape) != cur_shape:
-            raise ValueError(
-                f"L{layer_idx} replacement shape {tuple(w_f32.shape)} != existing {cur_shape}"
+    with dense_path.open("rb") as f:
+        h = hashlib.sha256()
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+        dense_sha = f"sha256:{h.hexdigest()}"
+
+        hdr, data_start = read_safetensors_header_from_file(f, str(dense_path))
+        for layer_idx in layer_list:
+            w_key = f"model.llm.layers.{layer_idx}.attn.wo_ud.weight"
+            w_f32, _, _ = read_block_fp8_tensor_from_file(
+                f,
+                w_key,
+                header=hdr,
+                data_start=data_start,
+                label=str(dense_path),
+                out_dtype=np.float32,
             )
-        arr = mx.array(w_f32, dtype=o_proj.weight.dtype)
-        prepared.append((o_proj, arr))
+            o_proj = lm_layers[layer_idx].self_attn.o_proj
+            cur_shape = tuple(int(d) for d in o_proj.weight.shape)
+            if tuple(w_f32.shape) != cur_shape:
+                raise ValueError(
+                    f"L{layer_idx} replacement shape {tuple(w_f32.shape)} != existing {cur_shape}"
+                )
+            arr = mx.array(w_f32, dtype=o_proj.weight.dtype)
+            prepared.append((o_proj, arr))
 
     if prepared:
         mx.eval(*(arr for _, arr in prepared))
@@ -636,7 +651,7 @@ def hot_swap_wo_ud_from_pack(
     mx.clear_cache()
     return {
         "pack_dir": str(pack_dir),
-        "dense_00001_sha256": sha256_file(dense_path),
+        "dense_00001_sha256": dense_sha,
         "swapped_layers": layer_list,
     }
 
@@ -830,16 +845,16 @@ def run_s2_direction_battery(
     if len(positions) != physical:
         raise ValueError(f"positions length {len(positions)} != physical_layers {physical}")
 
+    expected_visits_by_layer, _, _ = expected_visits_map(physical, ls, le, passes)
     rows: list[dict[str, Any]] = []
     for layer in range(physical):
         if str(layer) not in visits:
             raise ValueError(f"expected_visits missing physical layer {layer}")
         n_visits = int(visits[str(layer)])
-        if n_visits <= 0:
-            raise ValueError(f"non-positive expected_visits for layer {layer}: {n_visits}")
-        if ls <= layer < le and n_visits != passes:
+        expected_v = expected_visits_by_layer[layer]
+        if n_visits != expected_v:
             raise ValueError(
-                f"looped layer {layer} expected_visits={n_visits} != loop_num_passes={passes}"
+                f"layer {layer} expected_visits={n_visits} != geometry visits {expected_v}"
             )
         for visit in range(n_visits):
             rows.append(

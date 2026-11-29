@@ -110,15 +110,14 @@ def _parse_candidate_specs(specs: list[str]) -> list[tuple[str, Path]]:
             raise ValueError(f"--candidate must be NAME=PATH, got {spec!r}")
         raw_name, raw_path = spec.split("=", 1)
         name = raw_name.strip()
-        path_s = raw_path.strip()
         if not name:
             raise ValueError(f"--candidate name must be non-empty, got {spec!r}")
-        if not path_s:
+        if not raw_path.strip():
             raise ValueError(f"--candidate path must be non-empty, got {spec!r}")
         if name in seen_names:
             raise ValueError(f"duplicate --candidate name {name!r}")
         seen_names.add(name)
-        parsed.append((name, Path(path_s)))
+        parsed.append((name, Path(raw_path)))
     return parsed
 
 

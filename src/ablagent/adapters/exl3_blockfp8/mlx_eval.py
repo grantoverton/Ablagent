@@ -136,6 +136,8 @@ def match_capability_answer(probe: dict[str, str], text: str) -> bool:
         return re.sub(r"\s+", "", code_cand) == re.sub(r"\s+", "", expected_clean)
 
     sym_cand = candidate.rstrip(".!").strip()
+    if probe_id == "recall1" or "symbol" in prompt_lower:
+        return sym_cand == expected_clean
     return sym_cand.casefold() == expected_clean.casefold()
 
 
@@ -287,6 +289,7 @@ def score_logits_sequence_f64(
     tv_parts: list[np.ndarray] = []
     top1_parts: list[np.ndarray] = []
     top5_parts: list[np.ndarray] = []
+    expected_vocab: int | None = None
     for base_arr, cand_arr in zip(base_sequence, cand_sequence, strict=True):
         b = np.asarray(base_arr)
         c = np.asarray(cand_arr)
@@ -297,6 +300,13 @@ def score_logits_sequence_f64(
             raise ValueError(f"logit shape mismatch: {b.shape} vs {c.shape}")
         if b.shape[0] <= 0 or b.shape[-1] <= 0:
             raise ValueError(f"logits must be non-empty 2D arrays, got {b.shape}")
+        eff_vocab = b.shape[-1] if vocab_scored is None else min(int(vocab_scored), b.shape[-1])
+        if expected_vocab is None:
+            expected_vocab = eff_vocab
+        elif eff_vocab != expected_vocab:
+            raise ValueError(
+                f"vocabulary width mismatch across prompts: {eff_vocab} != {expected_vocab}"
+            )
         for start in range(0, b.shape[0], batch_size):
             end = min(start + batch_size, b.shape[0])
             kl_v, tv_v, t1_v, t5_v = _score_logits_chunk_f64(
@@ -416,8 +426,19 @@ def capture_gate_activations_mlx(
             all_logits_list.append(logits_np)
             last_logits_list.append(logits_np[-1].copy())
             nll_f64[i] = prompt_nll_f64(logits_np, ids_np)
+            if not pending_norm:
+                raise RuntimeError(f"row {i} missing lm.norm activation")
             final_state[i] = np.asarray(pending_norm[-1], dtype=np.float32)
 
+            expected_site_set = set(writer_sites)
+            recorded_site_set = set(pending_writer.keys())
+            if recorded_site_set != expected_site_set:
+                missing_sites = sorted(expected_site_set - recorded_site_set)
+                extra_sites = sorted(recorded_site_set - expected_site_set)
+                raise RuntimeError(
+                    f"row {i} writer visit mismatch: "
+                    f"missing={missing_sites[:5]}, extra={extra_sites[:5]}"
+                )
             for slot, (layer_idx, p) in enumerate(writer_sites):
                 writer_out[i, slot] = np.asarray(pending_writer[(layer_idx, p)], dtype=np.float32)
             mx.clear_cache()

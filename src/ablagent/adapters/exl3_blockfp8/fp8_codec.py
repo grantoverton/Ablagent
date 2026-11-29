@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import struct
 import tempfile
 from pathlib import Path
@@ -24,6 +25,8 @@ import numpy as np
 BLOCK_SIZE = 128
 FP8_E4M3_MAX = 448.0
 SCALE_MIN = 1e-12
+# Matches huggingface/safetensors MAX_HEADER_SIZE (100 MB).
+MAX_SAFETENSORS_HEADER_BYTES = 100_000_000
 
 DTYPE_SIZES: dict[str, int] = {
     "BOOL": 1,
@@ -31,7 +34,6 @@ DTYPE_SIZES: dict[str, int] = {
     "I8": 1,
     "F8_E4M3": 1,
     "F8_E5M2": 1,
-    "F8_E8M0": 1,
     "U16": 2,
     "I16": 2,
     "F16": 2,
@@ -242,22 +244,40 @@ def _validate_shape_and_expected_bytes(dtype: str, shape: Any, label: str) -> in
     return expected
 
 
+def read_safetensors_header_from_file(
+    f: Any, label: str = "<stream>"
+) -> tuple[dict[str, Any], int]:
+    """Read raw safetensors JSON header and data offset from an already-open binary file."""
+    file_size = os.fstat(f.fileno()).st_size
+    f.seek(0)
+    raw_len = f.read(8)
+    if len(raw_len) != 8:
+        raise ValueError(f"{label}: truncated safetensors header length")
+    header_len = struct.unpack("<Q", raw_len)[0]
+    if header_len > MAX_SAFETENSORS_HEADER_BYTES:
+        raise ValueError(
+            f"{label}: safetensors header length {header_len} exceeds limit "
+            f"{MAX_SAFETENSORS_HEADER_BYTES}"
+        )
+    remaining = file_size - 8
+    if header_len > remaining:
+        raise ValueError(
+            f"{label}: safetensors header length {header_len} exceeds remaining file bytes "
+            f"({remaining})"
+        )
+    raw_hdr = f.read(header_len)
+    if len(raw_hdr) != header_len:
+        raise ValueError(f"{label}: truncated safetensors header ({len(raw_hdr)} < {header_len})")
+    header = json.loads(raw_hdr)
+    if not isinstance(header, dict):
+        raise ValueError(f"{label}: safetensors header must be a JSON object")
+    return header, 8 + header_len
+
+
 def read_safetensors_header(path: Path) -> tuple[dict[str, Any], int]:
     """Read raw safetensors JSON header and byte offset of data section."""
     with path.open("rb") as f:
-        raw_len = f.read(8)
-        if len(raw_len) != 8:
-            raise ValueError(f"{path}: truncated safetensors header length")
-        header_len = struct.unpack("<Q", raw_len)[0]
-        raw_hdr = f.read(header_len)
-        if len(raw_hdr) != header_len:
-            raise ValueError(
-                f"{path}: truncated safetensors header ({len(raw_hdr)} < {header_len})"
-            )
-        header = json.loads(raw_hdr)
-    if not isinstance(header, dict):
-        raise ValueError(f"{path}: safetensors header must be a JSON object")
-    return header, 8 + header_len
+        return read_safetensors_header_from_file(f, str(path))
 
 
 def validate_safetensors_file(path: Path) -> tuple[dict[str, Any], int]:
@@ -328,27 +348,39 @@ def validate_safetensors_file(path: Path) -> tuple[dict[str, Any], int]:
     return header, data_start
 
 
-def read_safetensors_tensor_raw(
-    path: Path, key: str, header: dict[str, Any] | None = None, data_start: int | None = None
+def read_safetensors_tensor_raw_from_file(
+    f: Any,
+    key: str,
+    header: dict[str, Any],
+    data_start: int,
+    *,
+    label: str = "<stream>",
 ) -> tuple[str, list[int], bytes]:
-    """Read one tensor's ``(dtype_tag, shape, raw_bytes)`` without decoding."""
-    if header is None or data_start is None:
-        header, data_start = read_safetensors_header(path)
+    """Read one tensor's ``(dtype_tag, shape, raw_bytes)`` from an open binary file."""
     if key not in header or key == "__metadata__":
-        raise KeyError(f"tensor {key!r} not found in {path}")
+        raise KeyError(f"tensor {key!r} not found in {label}")
     entry = header[key]
     dtype = entry["dtype"]
     shape = list(entry["shape"])
     start, end = entry["data_offsets"]
-    expected = _validate_shape_and_expected_bytes(dtype, shape, f"{path}:{key}")
+    expected = _validate_shape_and_expected_bytes(dtype, shape, f"{label}:{key}")
     if end - start != expected:
-        raise ValueError(f"{path}:{key} byte length mismatch: {end - start} vs {expected}")
-    with path.open("rb") as f:
-        f.seek(data_start + start)
-        raw = f.read(end - start)
+        raise ValueError(f"{label}:{key} byte length mismatch: {end - start} vs {expected}")
+    f.seek(data_start + start)
+    raw = f.read(end - start)
     if len(raw) != expected:
-        raise ValueError(f"{path}:{key} truncated read: {len(raw)} vs {expected}")
+        raise ValueError(f"{label}:{key} truncated read: {len(raw)} vs {expected}")
     return dtype, shape, raw
+
+
+def read_safetensors_tensor_raw(
+    path: Path, key: str, header: dict[str, Any] | None = None, data_start: int | None = None
+) -> tuple[str, list[int], bytes]:
+    """Read one tensor's ``(dtype_tag, shape, raw_bytes)`` without decoding."""
+    with path.open("rb") as f:
+        if header is None or data_start is None:
+            header, data_start = read_safetensors_header_from_file(f, str(path))
+        return read_safetensors_tensor_raw_from_file(f, key, header, data_start, label=str(path))
 
 
 def read_safetensors_all_raw(
@@ -431,6 +463,37 @@ def write_safetensors_raw(
     return len(ordered_names), offset
 
 
+def read_block_fp8_tensor_from_file(
+    f: Any,
+    weight_key: str,
+    header: dict[str, Any],
+    data_start: int,
+    *,
+    label: str = "<stream>",
+    out_dtype: Any = np.float32,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Read and dequantize one Block-FP8 tensor pair from an open safetensors file."""
+    w_dtype, w_shape, w_raw = read_safetensors_tensor_raw_from_file(
+        f, weight_key, header, data_start, label=label
+    )
+    if w_dtype != "F8_E4M3":
+        raise ValueError(f"expected F8_E4M3 for {weight_key}, got {w_dtype}")
+    scale_key = (
+        f"{weight_key[:-7]}.weight_scale_inv"
+        if weight_key.endswith(".weight")
+        else f"{weight_key}_scale_inv"
+    )
+    s_dtype, s_shape, s_raw = read_safetensors_tensor_raw_from_file(
+        f, scale_key, header, data_start, label=label
+    )
+    if s_dtype != "F32":
+        raise ValueError(f"expected F32 for {scale_key}, got {s_dtype}")
+    q_u8 = np.frombuffer(w_raw, dtype=np.uint8).reshape(w_shape).copy()
+    scale_inv = np.frombuffer(s_raw, dtype="<f4").reshape(s_shape).copy()
+    deq = dequantize_block_fp8(q_u8, scale_inv, out_dtype=out_dtype)
+    return deq, q_u8, scale_inv
+
+
 def read_block_fp8_tensor(
     path: Path,
     weight_key: str,
@@ -443,20 +506,9 @@ def read_block_fp8_tensor(
 
     Returns ``(dequant_weight, q_u8, scale_inv_f32)``.
     """
-    if header is None or data_start is None:
-        header, data_start = read_safetensors_header(path)
-    w_dtype, w_shape, w_raw = read_safetensors_tensor_raw(path, weight_key, header, data_start)
-    if w_dtype != "F8_E4M3":
-        raise ValueError(f"expected F8_E4M3 for {weight_key}, got {w_dtype}")
-    scale_key = (
-        f"{weight_key[:-7]}.weight_scale_inv"
-        if weight_key.endswith(".weight")
-        else f"{weight_key}_scale_inv"
-    )
-    s_dtype, s_shape, s_raw = read_safetensors_tensor_raw(path, scale_key, header, data_start)
-    if s_dtype != "F32":
-        raise ValueError(f"expected F32 for {scale_key}, got {s_dtype}")
-    q_u8 = np.frombuffer(w_raw, dtype=np.uint8).reshape(w_shape).copy()
-    scale_inv = np.frombuffer(s_raw, dtype="<f4").reshape(s_shape).copy()
-    deq = dequantize_block_fp8(q_u8, scale_inv, out_dtype=out_dtype)
-    return deq, q_u8, scale_inv
+    with path.open("rb") as f:
+        if header is None or data_start is None:
+            header, data_start = read_safetensors_header_from_file(f, str(path))
+        return read_block_fp8_tensor_from_file(
+            f, weight_key, header, data_start, label=str(path), out_dtype=out_dtype
+        )

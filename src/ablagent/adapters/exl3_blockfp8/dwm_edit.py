@@ -18,7 +18,9 @@ Key invariants enforced (fail-closed):
 
 from __future__ import annotations
 
+import contextlib
 import datetime
+import errno
 import hashlib
 import io
 import json
@@ -412,6 +414,7 @@ def verify_derisked_exl3_pack(
     max_fp8_rel_rms: float = 0.035,
     min_proj_delta_cosine: float = 0.985,
     expected_directions_sha256: str | None = None,
+    require_checkpoint_provenance: bool = True,
 ) -> dict[str, Any]:
     """Independently verify an edited Design-B EXL3 candidate pack against its source.
 
@@ -578,8 +581,11 @@ def verify_derisked_exl3_pack(
             failures.extend(suh_report["failures"][:10])
 
     # Verify checkpoint.json contains zero local filesystem paths and matches directions digest
+    src_ckpt_p = src / "checkpoint.json"
     ckpt_p = cand / "checkpoint.json"
-    if ckpt_p.is_file():
+    if src_ckpt_p.is_file() and not ckpt_p.is_file():
+        failures.append("missing checkpoint.json in candidate pack")
+    elif ckpt_p.is_file():
         ckpt_obj = json.loads(ckpt_p.read_text())
         abs_paths = _has_absolute_paths(ckpt_obj)
         if abs_paths:
@@ -589,7 +595,10 @@ def verify_derisked_exl3_pack(
             if isinstance(ckpt_obj, dict) and isinstance(ckpt_obj.get("dwm_derisk"), dict)
             else None
         )
-        if recorded_dir_sha is not None and recorded_dir_sha != dir_meta["sha256"]:
+        if recorded_dir_sha is None:
+            if require_checkpoint_provenance and src_ckpt_p.is_file():
+                failures.append("checkpoint.json missing required dwm_derisk.directions_sha256")
+        elif recorded_dir_sha != dir_meta["sha256"]:
             failures.append(
                 f"checkpoint.json directions_sha256={recorded_dir_sha} != "
                 f"verified directions {dir_meta['sha256']}"
@@ -732,6 +741,7 @@ def build_derisked_exl3_pack(
         raise FileExistsError(f"output_dir already exists (pass overwrite=True): {out}")
 
     dir_p = Path(directions_path).resolve()
+    battery_p = Path(battery_path).resolve() if battery_path is not None else None
     raw_r_path = (
         Path(receipt_path)
         if receipt_path is not None
@@ -742,10 +752,11 @@ def build_derisked_exl3_pack(
         src=src,
         out=out,
         directions_path=dir_p,
-        battery_path=Path(battery_path) if battery_path is not None else None,
+        battery_path=battery_p,
     )
 
     dirmap, dir_meta = load_directions_map(dir_p)
+    battery_sha256 = sha256_file(battery_p) if battery_p is not None else None
     layer_list = sorted(int(x) for x in layers)
 
     src_dense = src / "dense-00001.safetensors"
@@ -786,10 +797,21 @@ def build_derisked_exl3_pack(
         raw_tensors[s_key] = ("F32", s_sh, s_new.tobytes())
         fp8_quant_reports[layer] = err_stats or {}
 
-    # 3-7. Build and independently verify in a sibling staging directory before replacing `out`
+    # 3-9. Build, verify, and publish transactionally (preserving previous candidate on any error)
     out.parent.mkdir(parents=True, exist_ok=True)
+    reserved_empty_out = False
+    if not overwrite:
+        try:
+            out.mkdir(exist_ok=False)
+            reserved_empty_out = True
+        except FileExistsError as exc:
+            raise FileExistsError(
+                f"output_dir already exists (pass overwrite=True): {out}"
+            ) from exc
+
     staging_dir = Path(tempfile.mkdtemp(prefix=f".{out.name}.staging-", dir=out.parent))
     swapped = False
+    backup_dir: Path | None = None
     try:
         link_summary: dict[str, str] = {}
         for item in sorted(src.iterdir()):
@@ -881,8 +903,40 @@ def build_derisked_exl3_pack(
                 f"readback verification FAILED for {out}: {verification['failures']}"
             )
 
-        # 8. Commit staged pack to `out` only after verification succeeds
-        if out.exists() or out.is_symlink():
+        # 8. Prepare receipt payload before committing `out`
+        receipt: dict[str, Any] = {
+            "schema": "inkling2-mini.exl3-blockfp8.s3-derisk-edit.v1",
+            "timestamp_utc": _utc_now(),
+            "status": "S3_EXL3_BLOCKFP8_EDIT_VERIFIED",
+            "source_pack_dir": str(src),
+            "candidate_pack_dir": str(out),
+            "direction_source": direction_source_label,
+            "directions_sha256": dir_meta["sha256"],
+            "battery_sha256": battery_sha256,
+            "alpha": float(alpha),
+            "layers": layer_list,
+            "surface": (
+                "model.llm.layers.{L}.attn.wo_ud.weight (128x128 OCP E4M3FN Block-FP8 + "
+                "F32 weight_scale_inv in dense-00001.safetensors)"
+            ),
+            "edit_method": (
+                "sequential per-pass consensus column orthogonalization in FP32 + deterministic "
+                "128x128 OCP E4M3FN Block-FP8 requantization; zero EXL3 expert or "
+                "non-target dense tensor changes"
+            ),
+            "dense_00001_tensors_written": n_written,
+            "dense_00001_data_bytes": data_bytes,
+            "source_dense_00001_sha256": verification["source_dense_00001_sha256"],
+            "candidate_dense_00001_sha256": verification["candidate_dense_00001_sha256"],
+            "hardlinked_file_count": sum(1 for m in link_summary.values() if m == "hardlink"),
+            "copied_file_count": sum(1 for m in link_summary.values() if m != "hardlink"),
+            "fp8_quant_stats": {str(k): v for k, v in fp8_quant_reports.items()},
+            "verification": verification,
+        }
+        receipt_text = json.dumps(receipt, indent=2) + "\n"
+
+        # 9. Commit staged pack and publish receipt; roll back `out` if receipt publication fails
+        if overwrite and (out.exists() or out.is_symlink()):
             backup_dir = Path(tempfile.mkdtemp(prefix=f".{out.name}.backup-", dir=out.parent))
             backup_dir.rmdir()
             out.rename(backup_dir)
@@ -891,49 +945,47 @@ def build_derisked_exl3_pack(
                 swapped = True
             except BaseException:
                 backup_dir.rename(out)
+                backup_dir = None
                 raise
+        else:
+            if not reserved_empty_out and (out.exists() or out.is_symlink()):
+                raise FileExistsError(f"output_dir already exists (pass overwrite=True): {out}")
+            try:
+                staging_dir.rename(out)
+                swapped = True
+                reserved_empty_out = False
+            except OSError as exc:
+                if exc.errno in (errno.EEXIST, errno.ENOTEMPTY, errno.ENOTDIR, errno.EISDIR):
+                    raise FileExistsError(
+                        f"output_dir already exists (pass overwrite=True): {out}"
+                    ) from exc
+                raise
+
+        try:
+            _write_text_atomic(r_path, receipt_text)
+        except BaseException:
+            # Roll back newly committed pack so previous pack and retry behavior stay intact
+            if out.exists() or out.is_symlink():
+                out.rename(staging_dir)
+                swapped = False
+            if backup_dir is not None:
+                backup_dir.rename(out)
+                backup_dir = None
+            raise
+
+        if backup_dir is not None:
             if backup_dir.is_dir() and not backup_dir.is_symlink():
                 shutil.rmtree(backup_dir)
             else:
                 backup_dir.unlink(missing_ok=True)
-        else:
-            staging_dir.rename(out)
-            swapped = True
+            backup_dir = None
     finally:
         if not swapped and staging_dir.exists():
             shutil.rmtree(staging_dir, ignore_errors=True)
+        if reserved_empty_out and out.is_dir() and not out.is_symlink():
+            with contextlib.suppress(OSError):
+                out.rmdir()
 
-    receipt: dict[str, Any] = {
-        "schema": "inkling2-mini.exl3-blockfp8.s3-derisk-edit.v1",
-        "timestamp_utc": _utc_now(),
-        "status": "S3_EXL3_BLOCKFP8_EDIT_VERIFIED",
-        "source_pack_dir": str(src),
-        "candidate_pack_dir": str(out),
-        "direction_source": direction_source_label,
-        "directions_sha256": dir_meta["sha256"],
-        "battery_sha256": sha256_file(Path(battery_path)) if battery_path else None,
-        "alpha": float(alpha),
-        "layers": layer_list,
-        "surface": (
-            "model.llm.layers.{L}.attn.wo_ud.weight (128x128 OCP E4M3FN Block-FP8 + "
-            "F32 weight_scale_inv in dense-00001.safetensors)"
-        ),
-        "edit_method": (
-            "sequential per-pass consensus column orthogonalization in FP32 + deterministic "
-            "128x128 OCP E4M3FN Block-FP8 requantization; zero EXL3 expert or "
-            "non-target dense tensor changes"
-        ),
-        "dense_00001_tensors_written": n_written,
-        "dense_00001_data_bytes": data_bytes,
-        "source_dense_00001_sha256": verification["source_dense_00001_sha256"],
-        "candidate_dense_00001_sha256": verification["candidate_dense_00001_sha256"],
-        "hardlinked_file_count": sum(1 for m in link_summary.values() if m == "hardlink"),
-        "copied_file_count": sum(1 for m in link_summary.values() if m != "hardlink"),
-        "fp8_quant_stats": {str(k): v for k, v in fp8_quant_reports.items()},
-        "verification": verification,
-    }
-
-    _write_text_atomic(r_path, json.dumps(receipt, indent=2) + "\n")
     receipt["receipt_path"] = str(r_path)
     return receipt
 

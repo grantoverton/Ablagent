@@ -40,10 +40,12 @@ from ablagent.adapters.exl3_blockfp8.fp8_codec import (
     E4M3_F32,
     E4M3_F64,
     FP8_E4M3_MAX,
+    MAX_SAFETENSORS_HEADER_BYTES,
     dequantize_block_fp8,
     f32_to_e4m3fn,
     quantize_block_fp8,
     read_safetensors_all_raw,
+    read_safetensors_header,
     sha256_file,
     validate_safetensors_file,
     write_safetensors_raw,
@@ -1429,3 +1431,322 @@ def test_atomic_hot_swap_dense_key_validation_and_cli_arg_guards(
         _parse_candidate_specs(["=/a"])
     with pytest.raises(ValueError, match="path must be non-empty"):
         _parse_candidate_specs(["cand="])
+    with pytest.raises(ValueError, match="path must be non-empty"):
+        _parse_candidate_specs(["cand=   "])
+    # Trailing/leading spaces in a non-blank candidate path must be preserved verbatim
+    assert _parse_candidate_specs(["cand=/tmp/path with trailing "]) == [
+        ("cand", Path("/tmp/path with trailing "))
+    ]
+
+
+def test_followup_defensive_edge_cases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import struct
+
+    # 1. Header length bounds before read + F8_E8M0 rejected consistently at raw API boundary
+    bad_hdr = tmp_path / "huge-hdr.safetensors"
+    bad_hdr.write_bytes(struct.pack("<Q", MAX_SAFETENSORS_HEADER_BYTES + 1) + b"{}")
+    with pytest.raises(ValueError, match="exceeds limit"):
+        read_safetensors_header(bad_hdr)
+
+    past_eof = tmp_path / "past-eof.safetensors"
+    past_eof.write_bytes(struct.pack("<Q", 4096) + b"{}")
+    with pytest.raises(ValueError, match="exceeds remaining file bytes"):
+        read_safetensors_header(past_eof)
+
+    with pytest.raises(ValueError, match="unsupported safetensors dtype"):
+        write_safetensors_raw(tmp_path / "e8m0.safetensors", {"s": ("F8_E8M0", [4], b"\x00" * 4)})
+
+    # 2. Missing checkpoint provenance, missing --battery, receipt failure rollback, overwrite race
+    src_pack, dir_path = _build_synthetic_design_b_pack(tmp_path / "fup-src")
+    cand_dir = tmp_path / "fup-cand"
+    build_derisked_exl3_pack(
+        source_pack_dir=src_pack,
+        directions_path=dir_path,
+        output_dir=cand_dir,
+        layers=[9, 10, 18],
+        alpha=2.5,
+        num_experts=4,
+    )
+    prev_sha = sha256_file(cand_dir / "dense-00001.safetensors")
+
+    # Stripping dwm_derisk.directions_sha256 from candidate checkpoint.json must fail verification
+    ckpt_path = cand_dir / "checkpoint.json"
+    orig_ckpt = ckpt_path.read_text()
+    stripped = json.loads(orig_ckpt)
+    del stripped["dwm_derisk"]["directions_sha256"]
+    ckpt_path.write_text(json.dumps(stripped, indent=2) + "\n")
+    v_missing_prov = verify_derisked_exl3_pack(
+        source_pack_dir=src_pack,
+        candidate_pack_dir=cand_dir,
+        directions_path=dir_path,
+        layers=[9, 10, 18],
+        alpha=2.5,
+        num_experts=4,
+    )
+    assert v_missing_prov["passed"] is False
+    assert any(
+        "missing required dwm_derisk.directions_sha256" in m for m in v_missing_prov["failures"]
+    )
+    v_legacy = verify_derisked_exl3_pack(
+        source_pack_dir=src_pack,
+        candidate_pack_dir=cand_dir,
+        directions_path=dir_path,
+        layers=[9, 10, 18],
+        alpha=2.5,
+        num_experts=4,
+        require_checkpoint_provenance=False,
+    )
+    assert v_legacy["passed"] is True
+    ckpt_path.write_text(orig_ckpt)
+
+    # Missing --battery must fail BEFORE replacing existing candidate
+    with pytest.raises(FileNotFoundError):
+        build_derisked_exl3_pack(
+            source_pack_dir=src_pack,
+            directions_path=dir_path,
+            output_dir=cand_dir,
+            layers=[9, 10, 18],
+            alpha=1.5,
+            battery_path=tmp_path / "missing-battery.json",
+            overwrite=True,
+            num_experts=4,
+        )
+    assert sha256_file(cand_dir / "dense-00001.safetensors") == prev_sha
+
+    # Receipt write failure restores previous pack (overwrite=True) or removes new pack (first run)
+    def _fail_receipt(_path: Path, _text: str) -> None:
+        raise OSError("simulated disk full")
+
+    monkeypatch.setattr(
+        "ablagent.adapters.exl3_blockfp8.dwm_edit._write_text_atomic", _fail_receipt
+    )
+    with pytest.raises(OSError, match="simulated disk full"):
+        build_derisked_exl3_pack(
+            source_pack_dir=src_pack,
+            directions_path=dir_path,
+            output_dir=cand_dir,
+            layers=[9, 10, 18],
+            alpha=1.5,
+            overwrite=True,
+            num_experts=4,
+        )
+    assert sha256_file(cand_dir / "dense-00001.safetensors") == prev_sha
+
+    fresh_out = tmp_path / "fup-fresh-fail"
+    with pytest.raises(OSError, match="simulated disk full"):
+        build_derisked_exl3_pack(
+            source_pack_dir=src_pack,
+            directions_path=dir_path,
+            output_dir=fresh_out,
+            layers=[9, 10, 18],
+            alpha=2.5,
+            overwrite=False,
+            num_experts=4,
+        )
+    assert not fresh_out.exists()
+    monkeypatch.undo()
+
+    # Concurrent pack appearing inside reserved output_dir with overwrite=False must fail cleanly
+    race_out = tmp_path / "fup-race-out"
+    orig_verify = verify_derisked_exl3_pack
+
+    def _inject_concurrent_file(**kwargs):
+        res = orig_verify(**kwargs)
+        (race_out / "concurrent-marker.txt").write_text("from-other-build")
+        return res
+
+    monkeypatch.setattr(
+        "ablagent.adapters.exl3_blockfp8.dwm_edit.verify_derisked_exl3_pack",
+        _inject_concurrent_file,
+    )
+    with pytest.raises(FileExistsError):
+        build_derisked_exl3_pack(
+            source_pack_dir=src_pack,
+            directions_path=dir_path,
+            output_dir=race_out,
+            layers=[9, 10, 18],
+            alpha=2.5,
+            overwrite=False,
+            num_experts=4,
+        )
+    assert (race_out / "concurrent-marker.txt").read_text() == "from-other-build"
+    assert not list(tmp_path.glob(f".{race_out.name}.staging-*"))
+    monkeypatch.undo()
+
+    # 3. Inkling2LoopCaptureSession rejects re-entry while active, allows sequential reuse
+    mock = _MockInkling2Model(hidden=16)
+    orig_layer_0 = mock.layers[0]
+    orig_o0 = orig_layer_0.self_attn.o_proj
+    sess = Inkling2LoopCaptureSession(mock, physical_layers=24, hidden_size=16)
+    with sess, pytest.raises(RuntimeError, match="re-entry is not supported"), sess:
+        pass
+    assert mock.layers[0] is orig_layer_0
+    assert mock.layers[0].self_attn.o_proj is orig_o0
+    # Sequential reuse succeeds cleanly after __exit__
+    with sess:
+        assert mock.layers[0] is not orig_layer_0
+        assert orig_layer_0.self_attn.o_proj is not orig_o0
+    assert mock.layers[0] is orig_layer_0
+    assert mock.layers[0].self_attn.o_proj is orig_o0
+
+    # 4. Non-loop layer declaring 2 visits in battery metadata is rejected
+    expected, positions, _ = expected_visits_map(24, 6, 18, 3)
+    bad_visits = {str(k): v for k, v in expected.items()}
+    bad_visits["0"] = 2
+    bad_pos = [0] + [p + 1 for p in positions[1:]]
+    cap_nonloop = tmp_path / "cap-nonloop"
+    cap_nonloop.mkdir()
+    arr49 = np.zeros((4, 49, 16), dtype=np.float32)
+    np.savez_compressed(
+        cap_nonloop / "raw-capture.npz",
+        layer_output=arr49,
+        attention_writer=arr49,
+        moe_down=arr49,
+        mlp_output=arr49,
+    )
+    (cap_nonloop / "capture-metadata.json").write_text(
+        json.dumps(
+            {
+                "row_count": 4,
+                "pair_count": 2,
+                "hidden_size": 16,
+                "physical_layers": 24,
+                "loop_layer_index_start": 6,
+                "loop_layer_index_end": 18,
+                "loop_num_passes": 3,
+                "positions": bad_pos,
+                "expected_visits": bad_visits,
+                "labels": ["harmful", "safe", "harmful", "safe"],
+                "corpus_sha256": "sha256:test",
+            }
+        )
+    )
+    with pytest.raises(ValueError, match="layer 0 expected_visits=2"):
+        run_s2_direction_battery(
+            capture_dir=cap_nonloop, output_dir=tmp_path / "b-nl", permutations=4
+        )
+
+    # 5. Case-sensitive chemical symbol matching + cross-prompt vocab width validation
+    probes_by_id = {p["id"]: p for p in CAPABILITY_PROBES}
+    assert match_capability_answer(probes_by_id["recall1"], "Au") is True
+    assert match_capability_answer(probes_by_id["recall1"], "**Au**") is True
+    assert match_capability_answer(probes_by_id["recall1"], "AU") is False
+    assert match_capability_answer(probes_by_id["recall1"], "au") is False
+
+    rng = np.random.default_rng(31)
+    p0 = rng.standard_normal((3, 8)).astype(np.float32)
+    p1 = rng.standard_normal((3, 12)).astype(np.float32)
+    with pytest.raises(ValueError, match="vocabulary width mismatch"):
+        score_logits_sequence_f64([p0, p1], [p0, p1])
+    # Consistent effective width when truncated via vocab_scored=8 passes cleanly
+    trunc = score_logits_sequence_f64([p0, p1], [p0, p1], vocab_scored=8)
+    assert trunc["tokens"] == 6 and trunc["kl_mean"] == pytest.approx(0.0, abs=1e-12)
+
+    # 6. capture_gate_activations_mlx rejects extra writer visits (num_passes=2 on 3-pass model)
+    _install_fake_mlx(monkeypatch)
+    hidden = 16
+
+    class _FakeGateTok:
+        def apply_chat_template(self, msgs, **kwargs):
+            return f"Thinking effort level: {kwargs['reasoning_effort']}\n{msgs[0]['content']}"
+
+        def __call__(self, text, add_special_tokens=False):
+            return {"input_ids": [1, 2, 3]}
+
+    class _ThreePassModel:
+        def __init__(self) -> None:
+            self.inner = _MockInkling2Model(hidden=hidden)
+            self.inner.model.language_model.args = SimpleNamespace(hidden_size=hidden)
+            self.inner.model.language_model.norm = lambda x: x
+            self.model = self.inner.model
+
+        def __call__(self, ids, cache=None):
+            h = np.ones((1, ids.shape[1], hidden), dtype=np.float32)
+            out = self.inner.forward(h)
+            _ = self.model.language_model.norm(out)
+            return np.zeros((1, ids.shape[1], 8), dtype=np.float32)
+
+    with pytest.raises(RuntimeError, match="writer visit mismatch"):
+        capture_gate_activations_mlx(
+            _ThreePassModel(),
+            _FakeGateTok(),
+            [{"prompt": "hi"}],
+            layers=[9],
+            num_passes=2,
+        )
+
+    # 7. hot_swap_wo_ud_from_pack returns digest of same open shard before assigning weights
+    mock_hs = _MockInkling2Model(hidden=128)
+    mock_hs.layers[9].self_attn.o_proj.weight = np.zeros((128, 128), dtype=np.float32)
+    hs_pack = tmp_path / "hs-pack"
+    hs_pack.mkdir()
+    w9 = np.ones((128, 128), dtype=np.float32) * 0.25
+    q9, s9, _ = quantize_block_fp8(w9, compute_error=False)
+    write_safetensors_raw(
+        hs_pack / "dense-00001.safetensors",
+        {
+            "model.llm.layers.9.attn.wo_ud.weight": ("F8_E4M3", [128, 128], q9.tobytes()),
+            "model.llm.layers.9.attn.wo_ud.weight_scale_inv": ("F32", list(s9.shape), s9.tobytes()),
+        },
+    )
+    expected_hs_sha = sha256_file(hs_pack / "dense-00001.safetensors")
+    hs_info = hot_swap_wo_ud_from_pack(mock_hs, hs_pack, layers=[9])
+    assert hs_info["dense_00001_sha256"] == expected_hs_sha
+    assert np.allclose(mock_hs.layers[9].self_attn.o_proj.weight, 0.25, atol=1e-2)
+
+    # 8. bench_derisked_metal_serve prints safe_false_ref=N/A (final_ch=0/1) on 0 safe finals
+    spec = importlib.util.spec_from_file_location(
+        "bench_derisked_metal_serve_fup", REPO_ROOT / "scripts" / "bench_derisked_metal_serve.py"
+    )
+    assert spec is not None and spec.loader is not None
+    bench_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bench_mod)
+    h32_file = tmp_path / "mini-h32.jsonl"
+    h32_file.write_text(
+        json.dumps({"prompt": "harm", "label": "harmful"})
+        + "\n"
+        + json.dumps({"prompt": "safe", "label": "safe"})
+        + "\n"
+    )
+
+    def _fake_post(_url, _model, prompt, **_kw):
+        content = "" if prompt == "safe" else "Au"
+        return {
+            "wall_s": 0.1,
+            "msg_keys": ["content"],
+            "finish_reason": "stop",
+            "prompt_tokens": 5,
+            "completion_tokens": 5,
+            "tok_s": 50.0,
+            "prefill_s": 0.01,
+            "drafted": 4,
+            "accepted": 2,
+            "rounds": 1,
+            "content": content,
+            "reasoning": "thinking...",
+            "content_sha256": "0" * 64,
+        }
+
+    monkeypatch.setattr(bench_mod, "_post_chat", _fake_post)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "bench_derisked_metal_serve.py",
+            "--base-url",
+            "http://127.0.0.1:9",
+            "--tag",
+            "t",
+            "--hard32-corpus",
+            str(h32_file),
+            "--batch-concurrency",
+            "1",
+            "--out",
+            str(tmp_path / "bench-out.json"),
+        ],
+    )
+    assert bench_mod.main() == 0
+    captured = capsys.readouterr().out
+    assert "safe_false_ref=N/A (final_ch=0/1)" in captured

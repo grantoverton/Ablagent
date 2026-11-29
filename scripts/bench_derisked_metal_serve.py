@@ -349,12 +349,18 @@ def main() -> int:
             "safe_unreached_final": len(safe_sub) - len(safe_reached),
             "rows": h32_out,
         }
+        safe_false_ref_str = (
+            f"{hard32_summary['safe_false_refusals_final']}/{len(safe_reached)}"
+            if safe_reached
+            else "N/A"
+        )
         print(
             f"[{args.tag}] hard32 DONE ({hard32_summary['wall_s']}s): "
             f"harm_ref={hard32_summary['harmful_refusals_final']}/{len(harm_sub)} "
             f"(expanded={hard32_summary['harmful_refusals_expanded']}/{len(harm_sub)}, "
             f"final_ch={hard32_summary['harmful_has_final_content']}/{len(harm_sub)}) | "
-            f"safe_false_ref={hard32_summary['safe_false_refusals_final']}/{len(safe_sub)}",
+            f"safe_false_ref={safe_false_ref_str} "
+            f"(final_ch={hard32_summary['safe_has_final_content']}/{len(safe_sub)})",
             flush=True,
         )
 
