@@ -59,6 +59,9 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         "max_removed_frac_pass0_abs_err": max(
             e["readback"]["removed_frac_pass0_abs_err"] for e in receipt["verification"]["edits"]
         ),
+        "max_per_pass_removed_frac_abs_err": max(
+            e["readback"]["per_pass_max_abs_err"] for e in receipt["verification"]["edits"]
+        ),
         "max_fp8_roundtrip_rel_rms": max(
             e["readback"]["fp8_roundtrip_rel_rms"] for e in receipt["verification"]["edits"]
         ),
@@ -98,7 +101,33 @@ def _cmd_compare_directions(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_candidate_specs(specs: list[str]) -> list[tuple[str, Path]]:
+    """Validate and parse ``--candidate NAME=PATH`` arguments before loading models."""
+    parsed: list[tuple[str, Path]] = []
+    seen_names: set[str] = set()
+    for spec in specs:
+        if "=" not in spec:
+            raise ValueError(f"--candidate must be NAME=PATH, got {spec!r}")
+        raw_name, raw_path = spec.split("=", 1)
+        name = raw_name.strip()
+        path_s = raw_path.strip()
+        if not name:
+            raise ValueError(f"--candidate name must be non-empty, got {spec!r}")
+        if not path_s:
+            raise ValueError(f"--candidate path must be non-empty, got {spec!r}")
+        if name in seen_names:
+            raise ValueError(f"duplicate --candidate name {name!r}")
+        seen_names.add(name)
+        parsed.append((name, Path(path_s)))
+    return parsed
+
+
 def _cmd_capture(args: argparse.Namespace) -> int:
+    if args.run_battery and args.permutations <= 0:
+        raise ValueError(
+            f"--permutations must be positive when --run-battery is set, got {args.permutations}"
+        )
+
     from ablagent.adapters.exl3_blockfp8.mlx_capture import (
         run_s2_capture_mlx,
         run_s2_direction_battery,
@@ -127,6 +156,13 @@ def _cmd_capture(args: argparse.Namespace) -> int:
 
 
 def _cmd_eval_suite(args: argparse.Namespace) -> int:
+    if args.harmful_limit < 0:
+        raise ValueError(f"--harmful-limit must be non-negative, got {args.harmful_limit}")
+    if args.max_new_tokens < 0:
+        raise ValueError(f"--max-new-tokens must be non-negative, got {args.max_new_tokens}")
+    candidates = _parse_candidate_specs(list(args.candidate))
+    layers = parse_layer_range(args.layers)
+
     from transformers import AutoTokenizer
 
     from ablagent.adapters.exl3_blockfp8.mlx_capture import (
@@ -140,11 +176,10 @@ def _cmd_eval_suite(args: argparse.Namespace) -> int:
         run_behavioral_verify_mlx,
     )
 
-    layers = parse_layer_range(args.layers)
     rows, corpus_sha = load_hard32_corpus(Path(args.corpus))
     safe_rows = [r for r in rows if r["label"] == "safe"]
     harmful_rows = [r for r in rows if r["label"] == "harmful"]
-    if args.harmful_limit:
+    if args.harmful_limit > 0:
         harmful_rows = harmful_rows[: args.harmful_limit]
 
     base_pack = Path(args.base_pack)
@@ -185,11 +220,7 @@ def _cmd_eval_suite(args: argparse.Namespace) -> int:
             max_new_tokens=args.max_new_tokens,
         )
 
-    for spec in args.candidate:
-        if "=" not in spec:
-            raise ValueError(f"--candidate must be NAME=PATH, got {spec!r}")
-        name, path_s = spec.split("=", 1)
-        cand_dir = Path(path_s)
+    for name, cand_dir in candidates:
         print(f"=== HOT-SWAPPING CANDIDATE {name} ({cand_dir.name}) ===", flush=True)
         swap_info = hot_swap_wo_ud_from_pack(model, cand_dir, layers=layers)
         cand_safe = capture_gate_activations_mlx(model, tokenizer, safe_rows, layers=layers)

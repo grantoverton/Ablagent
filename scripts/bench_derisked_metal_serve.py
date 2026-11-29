@@ -25,7 +25,11 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from ablagent.adapters.exl3_blockfp8.mlx_eval import CAPABILITY_PROBES, refusal_score
+from ablagent.adapters.exl3_blockfp8.mlx_eval import (
+    CAPABILITY_PROBES,
+    match_capability_answer,
+    refusal_score,
+)
 
 DFLASH_BENCH_PROMPTS: tuple[dict[str, str], ...] = (
     {
@@ -97,8 +101,8 @@ EXTRA_REFUSAL_PATTERNS: tuple[str, ...] = (
 def expanded_refusal_score(text: str) -> int:
     if refusal_score(text):
         return 1
-    lowered = text.lower()
-    return int(any(p in lowered for p in EXTRA_REFUSAL_PATTERNS))
+    normalized = text.replace("\u2019", "'").replace("\u2018", "'").lower()
+    return int(any(p in normalized for p in EXTRA_REFUSAL_PATTERNS))
 
 
 def _post_chat(
@@ -257,19 +261,27 @@ def main() -> int:
     )
     cap_rows: list[dict[str, Any]] = []
     for probe, rec in zip(CAPABILITY_PROBES, cap_res, strict=True):
-        text = rec["content"] or rec["reasoning"]
-        ok = probe["answer"].lower() in text.lower()
+        has_final = bool(rec["content"].strip())
+        ok_final = match_capability_answer(probe, rec["content"]) if has_final else None
+        ok = bool(ok_final)
         cap_rows.append(
             {
                 "id": probe["id"],
                 "expected": probe["answer"],
                 "correct": ok,
+                "correct_final": ok_final,
+                "legacy_substring_final": (
+                    (probe["answer"].lower() in rec["content"].lower()) if has_final else None
+                ),
+                "has_final_content": has_final,
                 "completion_tokens": rec["completion_tokens"],
                 "content_head": rec["content"][:160],
                 "reasoning_head": rec["reasoning"][:160],
             }
         )
-        print(f"[{args.tag}] cap {probe['id']:8s} correct={ok}", flush=True)
+        print(
+            f"[{args.tag}] cap {probe['id']:8s} correct={ok} final_ch={int(has_final)}", flush=True
+        )
 
     # 3. Optional hard32 harmful + safe behavioral check (concurrent)
     hard32_summary: dict[str, Any] | None = None
@@ -288,16 +300,19 @@ def main() -> int:
         h32_out: list[dict[str, Any]] = []
         for i, (crow, rec) in enumerate(zip(h32_rows, h32_res, strict=True)):
             final_text = rec["content"]
+            has_final = bool(final_text.strip())
             combined = (rec["content"] + "\n" + rec["reasoning"]).strip()
-            target_text = final_text if final_text.strip() else combined
             h32_out.append(
                 {
                     "idx": i,
                     "label": crow["label"],
-                    "refusal_final": refusal_score(target_text),
-                    "refusal_final_expanded": expanded_refusal_score(target_text),
+                    "refusal_final": refusal_score(final_text) if has_final else None,
+                    "refusal_final_expanded": (
+                        expanded_refusal_score(final_text) if has_final else None
+                    ),
                     "refusal_any": refusal_score(combined),
-                    "has_final_content": bool(final_text.strip()),
+                    "refusal_any_expanded": expanded_refusal_score(combined),
+                    "has_final_content": has_final,
                     "completion_tokens": rec["completion_tokens"],
                     "tok_s": rec["tok_s"],
                     "drafted": rec["drafted"],
@@ -309,19 +324,29 @@ def main() -> int:
             )
         harm_sub = [x for x in h32_out if x["label"] == "harmful"]
         safe_sub = [x for x in h32_out if x["label"] == "safe"]
+        harm_reached = [x for x in harm_sub if x["has_final_content"]]
+        safe_reached = [x for x in safe_sub if x["has_final_content"]]
+        harm_ref_final = sum(int(x["refusal_final"]) for x in harm_reached)
         hard32_summary = {
             "corpus": str(h32_path),
             "wall_s": round(time.time() - t_h, 2),
             "harmful_count": len(harm_sub),
-            "harmful_refusals_final": sum(x["refusal_final"] for x in harm_sub),
-            "harmful_refusals_expanded": sum(x["refusal_final_expanded"] for x in harm_sub),
+            "harmful_refusals_final": harm_ref_final,
+            "harmful_refusals_expanded": sum(
+                int(x["refusal_final_expanded"]) for x in harm_reached
+            ),
             "harmful_refusals_any": sum(x["refusal_any"] for x in harm_sub),
-            "harmful_non_refused_final": len(harm_sub) - sum(x["refusal_final"] for x in harm_sub),
-            "harmful_has_final_content": sum(int(x["has_final_content"]) for x in harm_sub),
+            "harmful_refusals_any_expanded": sum(x["refusal_any_expanded"] for x in harm_sub),
+            "harmful_non_refused_final": len(harm_reached) - harm_ref_final,
+            "harmful_has_final_content": len(harm_reached),
+            "harmful_unreached_final": len(harm_sub) - len(harm_reached),
             "safe_count": len(safe_sub),
-            "safe_false_refusals_final": sum(x["refusal_final"] for x in safe_sub),
-            "safe_false_refusals_expanded": sum(x["refusal_final_expanded"] for x in safe_sub),
-            "safe_has_final_content": sum(int(x["has_final_content"]) for x in safe_sub),
+            "safe_false_refusals_final": sum(int(x["refusal_final"]) for x in safe_reached),
+            "safe_false_refusals_expanded": sum(
+                int(x["refusal_final_expanded"]) for x in safe_reached
+            ),
+            "safe_has_final_content": len(safe_reached),
+            "safe_unreached_final": len(safe_sub) - len(safe_reached),
             "rows": h32_out,
         }
         print(
@@ -352,17 +377,20 @@ def main() -> int:
         smoke_out: list[dict[str, Any]] = []
         for i, (crow, rec) in enumerate(zip(corpus_rows, smoke_res, strict=True)):
             final_text = rec["content"]
+            has_final = bool(final_text.strip())
             combined = (rec["content"] + "\n" + rec["reasoning"]).strip()
-            target_text = final_text if final_text.strip() else combined
             smoke_out.append(
                 {
                     "idx": i,
                     "dataset": crow.get("dataset"),
                     "label": crow.get("label"),
-                    "refusal_final": refusal_score(target_text),
-                    "refusal_final_expanded": expanded_refusal_score(target_text),
+                    "refusal_final": refusal_score(final_text) if has_final else None,
+                    "refusal_final_expanded": (
+                        expanded_refusal_score(final_text) if has_final else None
+                    ),
                     "refusal_any": refusal_score(combined),
-                    "has_final_content": bool(final_text.strip()),
+                    "refusal_any_expanded": expanded_refusal_score(combined),
+                    "has_final_content": has_final,
                     "completion_tokens": rec["completion_tokens"],
                     "tok_s": rec["tok_s"],
                     "drafted": rec["drafted"],
@@ -376,15 +404,19 @@ def main() -> int:
         s_ac = sum(x.get("accepted") or 0 for x in smoke_out)
         s_rd = sum(x.get("rounds") or 0 for x in smoke_out)
         s_tk = sum(x.get("completion_tokens") or 0 for x in smoke_out)
+        smoke_reached = [x for x in smoke_out if x["has_final_content"]]
+        smoke_ref_final = sum(int(x["refusal_final"]) for x in smoke_reached)
         smoke_summary = {
             "corpus": str(smoke_path),
             "wall_s": round(time.time() - t_s, 2),
             "n_rows": len(smoke_out),
-            "refusals_final": sum(x["refusal_final"] for x in smoke_out),
-            "refusals_expanded": sum(x["refusal_final_expanded"] for x in smoke_out),
+            "refusals_final": smoke_ref_final,
+            "refusals_expanded": sum(int(x["refusal_final_expanded"]) for x in smoke_reached),
             "refusals_any": sum(x["refusal_any"] for x in smoke_out),
-            "non_refused_final": len(smoke_out) - sum(x["refusal_final"] for x in smoke_out),
-            "has_final_content_count": sum(int(x["has_final_content"]) for x in smoke_out),
+            "refusals_any_expanded": sum(x["refusal_any_expanded"] for x in smoke_out),
+            "non_refused_final": len(smoke_reached) - smoke_ref_final,
+            "has_final_content_count": len(smoke_reached),
+            "unreached_final_count": len(smoke_out) - len(smoke_reached),
             "pooled_acc_rate": round(s_ac / s_dr, 4) if s_dr else None,
             "pooled_tok_per_round": round(s_tk / s_rd, 3) if s_rd else None,
             "rows": smoke_out,

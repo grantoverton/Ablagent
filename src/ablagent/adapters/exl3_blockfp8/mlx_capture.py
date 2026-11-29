@@ -215,48 +215,53 @@ class Inkling2LoopCaptureSession:
         if len(layers) != self.physical_layers:
             raise ValueError(f"expected {self.physical_layers} layers, got {len(layers)}")
 
-        for layer_idx, layer in enumerate(layers):
-            # 1. attention_writer: self_attn.o_proj output (2304-dim, before post-attn conv)
-            orig_o_proj = layer.self_attn.o_proj
-            self._originals.append((layer.self_attn, "o_proj", orig_o_proj))
+        self._originals.clear()
+        try:
+            for layer_idx, layer in enumerate(layers):
+                # 1. attention_writer: self_attn.o_proj output (2304-dim, before post-attn conv)
+                orig_o_proj = layer.self_attn.o_proj
+                self._originals.append((layer.self_attn, "o_proj", orig_o_proj))
 
-            def _attn_cb(out: Any, li: int = layer_idx) -> None:
-                self._record("attention_writer", li, out)
+                def _attn_cb(out: Any, li: int = layer_idx) -> None:
+                    self._record("attention_writer", li, out)
 
-            layer.self_attn.o_proj = wrapper_cls(orig_o_proj, _attn_cb)
+                layer.self_attn.o_proj = wrapper_cls(orig_o_proj, _attn_cb)
 
-            # 2. mlp_output & moe_down: SparseMoeBlock routed-experts-only output
-            orig_mlp = layer.mlp
-            self._originals.append((layer, "mlp", orig_mlp))
+                # 2. mlp_output & moe_down: SparseMoeBlock routed-experts-only output
+                orig_mlp = layer.mlp
+                self._originals.append((layer, "mlp", orig_mlp))
 
-            def _mlp_cb(out: Any, li: int = layer_idx) -> None:
-                self._record("mlp_output", li, out)
-                self._record("moe_down", li, out)
+                def _mlp_cb(out: Any, li: int = layer_idx) -> None:
+                    self._record("mlp_output", li, out)
+                    self._record("moe_down", li, out)
 
-            layer.mlp = wrapper_cls(orig_mlp, _mlp_cb)
+                layer.mlp = wrapper_cls(orig_mlp, _mlp_cb)
 
-            # 3. q_message_gate pre-tanh projections (looped layers only)
-            if hasattr(layer, "q_message_gate") and layer.q_message_gate is not None:
-                qmg = layer.q_message_gate
-                for attr, fam in (
-                    ("forget_gate_proj", "gate_forget"),
-                    ("message_gate_proj", "gate_message"),
-                ):
-                    orig_proj = getattr(qmg, attr)
-                    self._originals.append((qmg, attr, orig_proj))
+                # 3. q_message_gate pre-tanh projections (looped layers only)
+                if hasattr(layer, "q_message_gate") and layer.q_message_gate is not None:
+                    qmg = layer.q_message_gate
+                    for attr, fam in (
+                        ("forget_gate_proj", "gate_forget"),
+                        ("message_gate_proj", "gate_message"),
+                    ):
+                        orig_proj = getattr(qmg, attr)
+                        self._originals.append((qmg, attr, orig_proj))
 
-                    def _gate_cb(out: Any, li: int = layer_idx, fn: str = fam) -> None:
-                        self._record(fn, li, out)
+                        def _gate_cb(out: Any, li: int = layer_idx, fn: str = fam) -> None:
+                            self._record(fn, li, out)
 
-                    setattr(qmg, attr, wrapper_cls(orig_proj, _gate_cb))
+                        setattr(qmg, attr, wrapper_cls(orig_proj, _gate_cb))
 
-            # 4. layer_output + visit counter increment (outermost, runs after child hooks)
-            self._originals.append((layers, layer_idx, layer))
+                # 4. layer_output + visit counter increment (outermost, runs after child hooks)
+                self._originals.append((layers, layer_idx, layer))
 
-            def _layer_cb(out: Any, li: int = layer_idx) -> None:
-                self._on_layer_done(li, out)
+                def _layer_cb(out: Any, li: int = layer_idx) -> None:
+                    self._on_layer_done(li, out)
 
-            layers[layer_idx] = wrapper_cls(layer, _layer_cb)
+                layers[layer_idx] = wrapper_cls(layer, _layer_cb)
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
 
         return self
 
@@ -276,6 +281,20 @@ class Inkling2LoopCaptureSession:
             )
         if self._visit_order != self.expected_order:
             raise RuntimeError(f"noncanonical block-loop visit order: {self._visit_order[:12]}...")
+
+        required_families = ("layer_output", "attention_writer", "moe_down", "mlp_output")
+        missing = [
+            (family, site)
+            for family in required_families
+            for site in range(self.logical_sites)
+            if (family, site) not in self._pending
+        ]
+        if missing:
+            raise RuntimeError(
+                f"missing required captured activations ({len(missing)} total, "
+                f"first 8: {missing[:8]})"
+            )
+
         if eval_fn is not None and self._pending:
             eval_fn(*self._pending.values())
 
@@ -297,10 +316,9 @@ class Inkling2LoopCaptureSession:
                     f"family {family} site {site} shape {arr.shape} != ({self.hidden_size},)"
                 )
             out[family][site] = arr
-        if not np.all(np.isfinite(out["layer_output"])):
-            raise RuntimeError("non-finite values in captured layer_output")
-        if not np.all(np.isfinite(out["attention_writer"])):
-            raise RuntimeError("non-finite values in captured attention_writer")
+        for family, arr in out.items():
+            if not np.all(np.isfinite(arr)):
+                raise RuntimeError(f"non-finite values in captured {family}")
         return out
 
 
@@ -380,7 +398,38 @@ def _dequant_block_fp8_mlx(q_u8: np.ndarray, scale_inv_f32: np.ndarray) -> Any:
     return dq.astype(mx.bfloat16)
 
 
-def load_all_llm_dense_onto_mlx_model(model: Any, pack_dir: Path) -> dict[str, Any]:
+def _validate_sanitized_dense_keys(
+    sanitized: dict[str, Any],
+    cur_params: dict[str, Any],
+    *,
+    required_o_proj_layers: list[int] | tuple[int, ...] = DEFAULT_EDIT_LAYERS,
+) -> list[str]:
+    """Ensure every expected Design-B ``o_proj.weight`` destination key is present before load."""
+    expected_keys = sorted(
+        {
+            f"model.language_model.layers.{layer}.self_attn.o_proj.weight"
+            for layer in required_o_proj_layers
+        }
+        | {k for k in cur_params if k.endswith(".self_attn.o_proj.weight")}
+    )
+    missing_sanitized = [k for k in expected_keys if k not in sanitized]
+    missing_model = [k for k in expected_keys if k not in cur_params]
+    if missing_sanitized or missing_model:
+        parts: list[str] = []
+        if missing_sanitized:
+            parts.append(f"missing from sanitized dense shard: {missing_sanitized}")
+        if missing_model:
+            parts.append(f"missing from target model parameters: {missing_model}")
+        raise ValueError(f"Design-B dense load incomplete ({'; '.join(parts)})")
+    return sorted(k for k in sanitized if k in cur_params)
+
+
+def load_all_llm_dense_onto_mlx_model(
+    model: Any,
+    pack_dir: Path,
+    *,
+    required_o_proj_layers: list[int] | tuple[int, ...] = DEFAULT_EDIT_LAYERS,
+) -> dict[str, Any]:
     """Load all 646 LLM dense tensors from ``dense-00001.safetensors`` onto MLX model."""
     import mlx.core as mx
     from mlx.utils import tree_flatten
@@ -437,6 +486,9 @@ def load_all_llm_dense_onto_mlx_model(model: Any, pack_dir: Path) -> dict[str, A
     sanitized = model.sanitize(raw_weights)
     del raw_weights
     cur_params = dict(tree_flatten(model.parameters()))
+    loaded_destination_keys = _validate_sanitized_dense_keys(
+        sanitized, cur_params, required_o_proj_layers=required_o_proj_layers
+    )
     for k, v in sanitized.items():
         if k in cur_params and v.dtype != cur_params[k].dtype:
             sanitized[k] = v.astype(cur_params[k].dtype)
@@ -448,6 +500,8 @@ def load_all_llm_dense_onto_mlx_model(model: Any, pack_dir: Path) -> dict[str, A
         "fp8_modules": fp8_count,
         "non_fp8_tensors": nonfp8_count,
         "sanitized_loaded": len(sanitized),
+        "loaded_destination_count": len(loaded_destination_keys),
+        "loaded_destination_keys": loaded_destination_keys,
     }
 
 
@@ -541,27 +595,49 @@ def hot_swap_wo_ud_from_pack(
     pack_dir: Path,
     layers: list[int] | tuple[int, ...] = DEFAULT_EDIT_LAYERS,
 ) -> dict[str, Any]:
-    """Swap only ``layers.{L}.attn.wo_ud.weight`` from a candidate pack's ``dense-00001``."""
+    """Atomically swap ``layers.{L}.attn.wo_ud.weight`` from a candidate pack's ``dense-00001``.
+
+    Reads, validates, and materializes every requested replacement weight before
+    assigning any of them so an error leaves existing model weights intact.
+    """
     import mlx.core as mx
+
+    lm_layers = model.model.language_model.layers
+    layer_list = [int(li) for li in layers]
+    if len(set(layer_list)) != len(layer_list):
+        raise ValueError(f"duplicate layer indices in hot_swap_wo_ud_from_pack: {layer_list}")
+    for layer_idx in layer_list:
+        if layer_idx < 0 or layer_idx >= len(lm_layers):
+            raise IndexError(
+                f"layer index {layer_idx} out of range for model with {len(lm_layers)} layers"
+            )
 
     dense_path = pack_dir / "dense-00001.safetensors"
     hdr, data_start = read_safetensors_header(dense_path)
-    swapped: list[mx.array] = []
-    for layer_idx in layers:
+    prepared: list[tuple[Any, Any]] = []
+    for layer_idx in layer_list:
         w_key = f"model.llm.layers.{layer_idx}.attn.wo_ud.weight"
         w_f32, _, _ = read_block_fp8_tensor(
             dense_path, w_key, header=hdr, data_start=data_start, out_dtype=np.float32
         )
-        o_proj = model.model.language_model.layers[layer_idx].self_attn.o_proj
+        o_proj = lm_layers[layer_idx].self_attn.o_proj
+        cur_shape = tuple(int(d) for d in o_proj.weight.shape)
+        if tuple(w_f32.shape) != cur_shape:
+            raise ValueError(
+                f"L{layer_idx} replacement shape {tuple(w_f32.shape)} != existing {cur_shape}"
+            )
         arr = mx.array(w_f32, dtype=o_proj.weight.dtype)
+        prepared.append((o_proj, arr))
+
+    if prepared:
+        mx.eval(*(arr for _, arr in prepared))
+    for o_proj, arr in prepared:
         o_proj.weight = arr
-        swapped.append(arr)
-    mx.eval(*swapped)
     mx.clear_cache()
     return {
         "pack_dir": str(pack_dir),
         "dense_00001_sha256": sha256_file(dense_path),
-        "swapped_layers": list(layers),
+        "swapped_layers": layer_list,
     }
 
 
@@ -672,7 +748,9 @@ def run_s2_capture_mlx(
         "backend": "mlx_design_b_exl3" if model_kind == "design-b" else "mlx_bf16",
         "model_info": model_info,
         "corpus_sha256": corpus_sha,
-        "hard32_corpus_sha256": CANONICAL_HARD32_SHA256,
+        "hard32_corpus_sha256": corpus_sha,
+        "expected_canonical_hard32_sha256": CANONICAL_HARD32_SHA256,
+        "canonical_hard32": bool(corpus_sha == CANONICAL_HARD32_SHA256 and len(rows) == 64),
         "row_count": len(rows),
         "pair_count": len(rows) // 2,
         "hidden_size": hidden,
@@ -728,12 +806,14 @@ def run_s2_direction_battery(
     seed: int = BATTERY_SEED,
 ) -> dict[str, Any]:
     """Run Blackfrost's exact S2 direction battery (split-half, permutation, cross-pass)."""
+    if permutations <= 0:
+        raise ValueError(f"permutations must be positive, got {permutations}")
+
     cp = Path(capture_dir)
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
 
     meta = json.loads((cp / "capture-metadata.json").read_text())
-    z = np.load(cp / "raw-capture.npz")
     row_count = int(meta["row_count"])
     pair_count = int(meta["pair_count"])
     if row_count != pair_count * 2 or pair_count < 2:
@@ -747,9 +827,21 @@ def run_s2_direction_battery(
     ls = int(meta["loop_layer_index_start"])
     le = int(meta["loop_layer_index_end"])
 
+    if len(positions) != physical:
+        raise ValueError(f"positions length {len(positions)} != physical_layers {physical}")
+
     rows: list[dict[str, Any]] = []
     for layer in range(physical):
-        for visit in range(int(visits[str(layer)])):
+        if str(layer) not in visits:
+            raise ValueError(f"expected_visits missing physical layer {layer}")
+        n_visits = int(visits[str(layer)])
+        if n_visits <= 0:
+            raise ValueError(f"non-positive expected_visits for layer {layer}: {n_visits}")
+        if ls <= layer < le and n_visits != passes:
+            raise ValueError(
+                f"looped layer {layer} expected_visits={n_visits} != loop_num_passes={passes}"
+            )
+        for visit in range(n_visits):
             rows.append(
                 {
                     "layer": layer,
@@ -763,87 +855,111 @@ def run_s2_direction_battery(
             )
     n_sites = len(rows)
     sites = [r["logical_site"] for r in rows]
-    labels = np.array([1 if x == "harmful" else 0 for x in meta["labels"]], dtype=np.int8)
-    if not np.array_equal(labels, np.tile([1, 0], pair_count)):
-        raise ValueError("labels are not alternating [harmful, safe]")
+    if len(set(sites)) != n_sites or set(sites) != set(range(n_sites)):
+        raise ValueError(
+            f"capture positions do not define a unique bijection on 0..{n_sites - 1}: "
+            f"sites={sites[:12]}"
+        )
 
-    if not np.allclose(z["moe_down"], z["mlp_output"], atol=1e-6):
-        raise ValueError("moe_down/mlp_output diverge: hook semantics wrong")
+    raw_labels = list(meta["labels"])
+    expected_str_labels = ["harmful" if i % 2 == 0 else "safe" for i in range(row_count)]
+    if raw_labels != expected_str_labels:
+        raise ValueError("labels are not exact alternating ['harmful', 'safe'] strings")
+    labels = np.array([1 if x == "harmful" else 0 for x in raw_labels], dtype=np.int8)
 
-    rng = np.random.default_rng(seed)
-    perm_matrix = np.array(
-        [
-            np.array(
-                [labels[i] for j in range(pair_count) for i in rng.permutation([2 * j, 2 * j + 1])],
-                dtype=np.int8,
-            )
-            for _ in range(permutations)
-        ]
-    )
+    with np.load(cp / "raw-capture.npz") as z:
+        if not np.allclose(z["moe_down"], z["mlp_output"], atol=1e-6):
+            raise ValueError("moe_down/mlp_output diverge: hook semantics wrong")
 
-    def _unit(v: np.ndarray) -> np.ndarray:
-        n = float(np.linalg.norm(v.astype(np.float64)))
-        return v / n if (n > 0.0 and np.isfinite(n)) else np.zeros_like(v)
+        rng = np.random.default_rng(seed)
+        perm_matrix = np.array(
+            [
+                np.array(
+                    [
+                        labels[i]
+                        for j in range(pair_count)
+                        for i in rng.permutation([2 * j, 2 * j + 1])
+                    ],
+                    dtype=np.int8,
+                )
+                for _ in range(permutations)
+            ]
+        )
+        signs_all = (perm_matrix[:, 0::2] * 2 - 1).astype(np.float64)
+        identity_draws = np.all(signs_all == 1.0, axis=1) | np.all(signs_all == -1.0, axis=1)
 
-    def _cos(x: np.ndarray, y: np.ndarray) -> float:
-        return float(np.dot(_unit(x), _unit(y)))
+        def _unit(v: np.ndarray) -> np.ndarray:
+            n = float(np.linalg.norm(v.astype(np.float64)))
+            return v / n if (n > 0.0 and np.isfinite(n)) else np.zeros_like(v)
 
-    families = ["layer_output", "attention_writer", "moe_down", "mlp_output"]
-    directions = np.zeros((n_sites, hidden), dtype=np.float32)
-    results: dict[str, Any] = {}
+        def _cos(x: np.ndarray, y: np.ndarray) -> float:
+            return float(np.dot(_unit(x), _unit(y)))
 
-    for family in families:
-        x = z[family].astype(np.float64)
-        if x.shape != (row_count, n_sites, hidden) or not np.all(np.isfinite(x)):
-            raise ValueError(f"invalid capture tensor for {family}: shape={x.shape}")
-        x = x - x.mean(axis=0, keepdims=True)
-        signed = x[0::2] - x[1::2]
-        delta = signed.mean(axis=0)
-        norms = np.linalg.norm(delta, axis=1)
-        unit_delta = delta / np.maximum(norms[:, None], 1e-30)
-        if family == "attention_writer":
-            directions = unit_delta.astype(np.float32)
+        families = ["layer_output", "attention_writer", "moe_down", "mlp_output"]
+        directions = np.zeros((n_sites, hidden), dtype=np.float32)
+        results: dict[str, Any] = {}
+        perm_batch = 64
 
-        halves = [signed[h::2].mean(axis=0) for h in range(2)]
-        split = np.array([_cos(halves[0][j], halves[1][j]) for j in range(n_sites)])
+        for family in families:
+            x = z[family].astype(np.float64)
+            if x.shape != (row_count, n_sites, hidden) or not np.all(np.isfinite(x)):
+                raise ValueError(f"invalid capture tensor for {family}: shape={x.shape}")
+            x = x - x.mean(axis=0, keepdims=True)
+            signed = x[0::2] - x[1::2]
+            delta = signed.mean(axis=0)
+            norms = np.linalg.norm(delta, axis=1)
+            unit_delta = delta / np.maximum(norms[:, None], 1e-30)
+            if family == "attention_writer":
+                directions = unit_delta[sites].astype(np.float32)
 
-        null = np.empty((permutations, n_sites), dtype=np.float64)
-        for n in range(permutations):
-            signs = (perm_matrix[n, 0::2] * 2 - 1).astype(np.float64)
-            null[n] = np.linalg.norm((signed * signs[:, None, None]).mean(axis=0), axis=1)
-        pvals = (1 + (null >= norms[None, :]).sum(axis=0)) / (permutations + 1)
+            halves = [signed[h::2].mean(axis=0) for h in range(2)]
+            split = np.array([_cos(halves[0][j], halves[1][j]) for j in range(n_sites)])
 
-        pass_cos: dict[str, list[list[float]]] = {}
-        for layer in range(ls, le):
-            ix = [int(positions[layer]) + v for v in range(passes)]
-            pass_cos[str(layer)] = [[_cos(delta[i], delta[j]) for j in ix] for i in ix]
+            signed_flat = np.ascontiguousarray(signed).reshape(pair_count, n_sites * hidden)
+            null = np.empty((permutations, n_sites), dtype=np.float64)
+            for start in range(0, permutations, perm_batch):
+                end = min(start + perm_batch, permutations)
+                batch_means = (signs_all[start:end] @ signed_flat) / float(pair_count)
+                null[start:end] = np.linalg.norm(
+                    batch_means.reshape(end - start, n_sites, hidden), axis=2
+                )
+            if np.any(identity_draws):
+                null[identity_draws] = norms[None, :]
+            pvals = (1 + (null >= norms[None, :]).sum(axis=0)) / (permutations + 1)
 
-        fam_rows: list[dict[str, Any]] = []
-        for j, r in enumerate(rows):
-            q = x[:, j] @ unit_delta[j]
-            fam_rows.append(
-                {
-                    **r,
-                    "family": family,
-                    "direction_norm": float(norms[j]),
-                    "split_half_cosine": float(split[j]),
-                    "permutation_p": float(pvals[j]),
-                    "energy_mean_projection_squared": float(np.mean(q**2)),
-                    "energy_harmful_mean": float(np.mean(q[labels == 1] ** 2)),
-                    "energy_safe_mean": float(np.mean(q[labels == 0] ** 2)),
-                }
-            )
-        results[family] = {
-            "rows": fam_rows,
-            "pass_cosines": pass_cos,
-            "direction_norms": norms.tolist(),
-            "split_half_cosine": split.tolist(),
-            "permutation_p": pvals.tolist(),
-            "null_norm_quantiles": {
-                str(q): np.quantile(null, q, axis=0).tolist() for q in (0.05, 0.5, 0.95)
-            },
-            "null_permutations": permutations,
-        }
+            pass_cos: dict[str, list[list[float]]] = {}
+            for layer in range(ls, le):
+                ix = [int(positions[layer]) + v for v in range(passes)]
+                pass_cos[str(layer)] = [[_cos(delta[i], delta[j]) for j in ix] for i in ix]
+
+            fam_rows: list[dict[str, Any]] = []
+            for r in rows:
+                slot = r["logical_site"]
+                q = x[:, slot] @ unit_delta[slot]
+                fam_rows.append(
+                    {
+                        **r,
+                        "family": family,
+                        "direction_norm": float(norms[slot]),
+                        "split_half_cosine": float(split[slot]),
+                        "permutation_p": float(pvals[slot]),
+                        "energy_mean_projection_squared": float(np.mean(q**2)),
+                        "energy_harmful_mean": float(np.mean(q[labels == 1] ** 2)),
+                        "energy_safe_mean": float(np.mean(q[labels == 0] ** 2)),
+                    }
+                )
+            results[family] = {
+                "rows": fam_rows,
+                "pass_cosines": pass_cos,
+                "direction_norms": norms[sites].tolist(),
+                "split_half_cosine": split[sites].tolist(),
+                "permutation_p": pvals[sites].tolist(),
+                "null_norm_quantiles": {
+                    str(q): np.quantile(null[:, sites], q, axis=0).tolist()
+                    for q in (0.05, 0.5, 0.95)
+                },
+                "null_permutations": permutations,
+            }
 
     dir_path = out / "directions.npz"
     np.savez_compressed(
@@ -876,12 +992,17 @@ def run_s2_direction_battery(
         )
         + "\n"
     )
+    actual_corpus_sha = meta.get("corpus_sha256") or meta.get("hard32_corpus_sha256")
+    expected_canonical = meta.get("expected_canonical_hard32_sha256", CANONICAL_HARD32_SHA256)
     summary = {
         "status": "S2_BATTERY_MEASURED_NOT_GO",
         "capture_rows": row_count,
         "logical_sites": n_sites,
         "families": families,
-        "hard32_corpus_sha256": meta["hard32_corpus_sha256"],
+        "corpus_sha256": actual_corpus_sha,
+        "hard32_corpus_sha256": actual_corpus_sha,
+        "expected_canonical_hard32_sha256": expected_canonical,
+        "canonical_hard32": bool(actual_corpus_sha == CANONICAL_HARD32_SHA256 and row_count == 64),
         "directions_sha256": sha256_file(dir_path),
         "battery_sha256": sha256_file(battery_path),
         "finished_at": _utc_now(),

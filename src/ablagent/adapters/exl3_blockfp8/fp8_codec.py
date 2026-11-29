@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import struct
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -220,19 +221,111 @@ def quantize_block_fp8(
             "orig_rms": orig_rms,
             "rel_rms": rms / max(orig_rms, 1e-12),
             "nan_codes": 0,
-            "scale_min": float(np.min(scale_inv)),
-            "scale_max": float(np.max(scale_inv)),
+            "scale_min": float(np.min(scale_inv)) if scale_inv.size else 0.0,
+            "scale_max": float(np.max(scale_inv)) if scale_inv.size else 0.0,
         }
 
     return q_u8, np.ascontiguousarray(scale_inv, dtype="<f4"), err_stats
 
 
+def _validate_shape_and_expected_bytes(dtype: str, shape: Any, label: str) -> int:
+    """Validate safetensors dtype and non-negative integer shape; return expected byte size."""
+    if dtype not in DTYPE_SIZES:
+        raise ValueError(f"{label}: unsupported safetensors dtype {dtype!r}")
+    if not isinstance(shape, (list, tuple)):
+        raise ValueError(f"{label}: invalid tensor shape {shape!r}")
+    expected = DTYPE_SIZES[dtype]
+    for dim in shape:
+        if isinstance(dim, bool) or not isinstance(dim, int) or dim < 0:
+            raise ValueError(f"{label}: invalid tensor dimension {dim!r} in shape {shape!r}")
+        expected *= dim
+    return expected
+
+
 def read_safetensors_header(path: Path) -> tuple[dict[str, Any], int]:
     """Read raw safetensors JSON header and byte offset of data section."""
     with path.open("rb") as f:
-        header_len = struct.unpack("<Q", f.read(8))[0]
-        header = json.loads(f.read(header_len))
+        raw_len = f.read(8)
+        if len(raw_len) != 8:
+            raise ValueError(f"{path}: truncated safetensors header length")
+        header_len = struct.unpack("<Q", raw_len)[0]
+        raw_hdr = f.read(header_len)
+        if len(raw_hdr) != header_len:
+            raise ValueError(
+                f"{path}: truncated safetensors header ({len(raw_hdr)} < {header_len})"
+            )
+        header = json.loads(raw_hdr)
+    if not isinstance(header, dict):
+        raise ValueError(f"{path}: safetensors header must be a JSON object")
     return header, 8 + header_len
+
+
+def validate_safetensors_file(path: Path) -> tuple[dict[str, Any], int]:
+    """Validate complete safetensors framing, offsets, EOF boundary, and ``safe_open`` parsing."""
+    file_size = path.stat().st_size
+    if file_size < 8:
+        raise ValueError(f"{path}: file too small ({file_size} bytes) to be safetensors")
+    header, data_start = read_safetensors_header(path)
+    if data_start > file_size:
+        raise ValueError(
+            f"{path}: header extends past EOF (data_start={data_start}, file_size={file_size})"
+        )
+    data_len = file_size - data_start
+
+    intervals: list[tuple[int, int, str]] = []
+    for name, entry in header.items():
+        if name == "__metadata__":
+            continue
+        if not isinstance(entry, dict):
+            raise ValueError(f"{path}:{name}: invalid header entry")
+        dtype = entry.get("dtype")
+        shape = entry.get("shape")
+        offsets = entry.get("data_offsets")
+        if not isinstance(dtype, str):
+            raise ValueError(f"{path}:{name}: missing or non-string dtype")
+        expected = _validate_shape_and_expected_bytes(dtype, shape, f"{path}:{name}")
+        if (
+            not isinstance(offsets, list)
+            or len(offsets) != 2
+            or any(isinstance(v, bool) or not isinstance(v, int) for v in offsets)
+        ):
+            raise ValueError(f"{path}:{name}: invalid data_offsets {offsets!r}")
+        start, end = offsets
+        if start < 0 or end < start or end > data_len:
+            raise ValueError(
+                f"{path}:{name}: data_offsets [{start}, {end}] out of bounds for {data_len} bytes"
+            )
+        if end - start != expected:
+            raise ValueError(f"{path}:{name} byte length mismatch: {end - start} vs {expected}")
+        intervals.append((start, end, name))
+
+    intervals.sort(key=lambda item: (item[0], item[1]))
+    cursor = 0
+    for start, end, name in intervals:
+        if start != cursor:
+            raise ValueError(
+                f"{path}:{name}: non-contiguous or overlapping data_offsets "
+                f"(expected start {cursor}, got {start})"
+            )
+        cursor = end
+    if cursor != data_len:
+        raise ValueError(
+            f"{path}: safetensors data buffer ends at {cursor}, expected EOF at {data_len}"
+        )
+
+    from safetensors import safe_open
+
+    try:
+        with safe_open(str(path), framework="numpy") as sf:
+            sf_keys = list(sf.keys())
+    except Exception as exc:
+        raise ValueError(f"safetensors validation failed for {path}: {exc}") from exc
+
+    if len(sf_keys) != len(intervals):
+        raise ValueError(
+            f"safe_open key count mismatch on {path}: {len(sf_keys)} vs {len(intervals)}"
+        )
+    return header, data_start
 
 
 def read_safetensors_tensor_raw(
@@ -247,9 +340,7 @@ def read_safetensors_tensor_raw(
     dtype = entry["dtype"]
     shape = list(entry["shape"])
     start, end = entry["data_offsets"]
-    expected = DTYPE_SIZES[dtype]
-    for dim in shape:
-        expected *= dim
+    expected = _validate_shape_and_expected_bytes(dtype, shape, f"{path}:{key}")
     if end - start != expected:
         raise ValueError(f"{path}:{key} byte length mismatch: {end - start} vs {expected}")
     with path.open("rb") as f:
@@ -274,9 +365,7 @@ def read_safetensors_all_raw(
             dtype = entry["dtype"]
             shape = list(entry["shape"])
             start, end = entry["data_offsets"]
-            expected = DTYPE_SIZES[dtype]
-            for dim in shape:
-                expected *= dim
+            expected = _validate_shape_and_expected_bytes(dtype, shape, f"{path}:{name}")
             if end - start != expected:
                 raise ValueError(f"{path}:{name} byte length mismatch: {end - start} vs {expected}")
             f.seek(data_start + start)
@@ -292,7 +381,7 @@ def write_safetensors_raw(
     tensors: dict[str, tuple[str, list[int], bytes]],
     metadata: dict[str, str] | None = None,
 ) -> tuple[int, int]:
-    """Atomically write a safetensors shard from raw byte tuples and validate with safe_open."""
+    """Atomically write a safetensors shard from raw byte tuples and validate before swap."""
     header: dict[str, Any] = {}
     if metadata:
         header["__metadata__"] = {str(k): str(v) for k, v in metadata.items()}
@@ -301,9 +390,7 @@ def write_safetensors_raw(
     offset = 0
     for name in ordered_names:
         dtype, shape, raw = tensors[name]
-        expected = DTYPE_SIZES[dtype]
-        for dim in shape:
-            expected *= dim
+        expected = _validate_shape_and_expected_bytes(dtype, shape, name)
         if len(raw) != expected:
             raise ValueError(f"{name}: len(raw)={len(raw)} != expected={expected}")
         header[name] = {
@@ -318,22 +405,29 @@ def write_safetensors_raw(
     header_bytes += b" " * pad
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    tmp_path: Path | None = None
+    replaced = False
     try:
-        with tmp_path.open("wb") as f:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            dir=path.parent,
+            delete=False,
+        ) as f:
+            tmp_path = Path(f.name)
             f.write(struct.pack("<Q", len(header_bytes)))
             f.write(header_bytes)
             for name in ordered_names:
                 f.write(tensors[name][2])
+            f.flush()
+        validate_safetensors_file(tmp_path)
         tmp_path.replace(path)
+        replaced = True
     finally:
-        tmp_path.unlink(missing_ok=True)
+        if tmp_path is not None and not replaced:
+            tmp_path.unlink(missing_ok=True)
 
-    from safetensors import safe_open
-
-    with safe_open(str(path), framework="numpy") as sf:
-        if len(list(sf.keys())) != len(ordered_names):
-            raise RuntimeError(f"safe_open key count mismatch on {path}")
     return len(ordered_names), offset
 
 

@@ -19,9 +19,13 @@ Key invariants enforced (fail-closed):
 from __future__ import annotations
 
 import datetime
+import hashlib
+import io
 import json
 import os
+import posixpath
 import shutil
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +40,7 @@ from ablagent.adapters.exl3_blockfp8.fp8_codec import (
     read_safetensors_header,
     read_safetensors_tensor_raw,
     sha256_file,
+    validate_safetensors_file,
     write_safetensors_raw,
 )
 
@@ -88,17 +93,21 @@ def load_directions_map(
 ) -> tuple[dict[tuple[int, int], np.ndarray], dict[str, Any]]:
     """Load Blackfrost-compatible ``directions.npz`` into ``{(layer, visit): vec_f32}``.
 
-    Fails closed if any vector is non-finite or not unit-normalized within ``norm_tol``.
+    Reads and hashes one in-memory snapshot so the loaded vectors and returned
+    SHA-256 digest always refer to the exact same bytes. Fails closed if any
+    vector is non-finite or not unit-normalized within ``norm_tol``.
     """
-    z = np.load(directions_path)
-    required = ("directions", "layers", "visits")
-    for key in required:
-        if key not in z.files:
-            raise ValueError(f"{directions_path} missing required array {key!r}")
+    raw_bytes = Path(directions_path).read_bytes()
+    digest = f"sha256:{hashlib.sha256(raw_bytes).hexdigest()}"
+    with np.load(io.BytesIO(raw_bytes)) as z:
+        required = ("directions", "layers", "visits")
+        for key in required:
+            if key not in z.files:
+                raise ValueError(f"{directions_path} missing required array {key!r}")
 
-    directions = np.asarray(z["directions"], dtype=np.float32)
-    layers = np.asarray(z["layers"], dtype=np.int64)
-    visits = np.asarray(z["visits"], dtype=np.int64)
+        directions = np.asarray(z["directions"], dtype=np.float32)
+        layers = np.asarray(z["layers"], dtype=np.int64)
+        visits = np.asarray(z["visits"], dtype=np.int64)
     if directions.ndim != 2:
         raise ValueError(f"directions must be 2D, got {directions.shape}")
     if layers.shape != (directions.shape[0],) or visits.shape != (directions.shape[0],):
@@ -125,9 +134,9 @@ def load_directions_map(
     meta = {
         "n_sites": int(directions.shape[0]),
         "hidden_size": int(directions.shape[1]),
-        "min_norm": float(np.min(norms)),
-        "max_norm": float(np.max(norms)),
-        "sha256": sha256_file(directions_path),
+        "min_norm": float(np.min(norms)) if norms.size else 0.0,
+        "max_norm": float(np.max(norms)) if norms.size else 0.0,
+        "sha256": digest,
     }
     return dirmap, meta
 
@@ -207,6 +216,15 @@ def apply_per_pass_orthogonalization(
     return np.ascontiguousarray(w_edit, dtype=np.float32), metrics
 
 
+def _safe_delta_cosine(a: np.ndarray, b: np.ndarray, norm_a: float, norm_b: float) -> float:
+    """Cosine similarity between two deltas; 1.0 only when both are zero, 0.0 if one is erased."""
+    if norm_a == 0.0 and norm_b == 0.0:
+        return 1.0
+    if norm_a == 0.0 or norm_b == 0.0:
+        return 0.0
+    return float(np.sum(a * b) / (norm_a * norm_b))
+
+
 def compute_readback_directional_metrics(
     w_orig_f32: np.ndarray,
     w_edit_f32: np.ndarray,
@@ -229,11 +247,7 @@ def compute_readback_directional_metrics(
     delta_rb = wr - w0
     delta_fp32_n = float(np.linalg.norm(delta_fp32))
     delta_rb_n = float(np.linalg.norm(delta_rb))
-    delta_cos = (
-        float(np.sum(delta_fp32 * delta_rb) / (delta_fp32_n * delta_rb_n))
-        if (delta_fp32_n > 0.0 and delta_rb_n > 0.0)
-        else 1.0
-    )
+    delta_cos = _safe_delta_cosine(delta_fp32, delta_rb, delta_fp32_n, delta_rb_n)
 
     per_pass_fp32: list[float] = []
     per_pass_rb: list[float] = []
@@ -252,9 +266,7 @@ def compute_readback_directional_metrics(
         dp_fp32 = post_fp32 - pre
         dp_rb = post_rb - pre
         n1, n2 = float(np.linalg.norm(dp_fp32)), float(np.linalg.norm(dp_rb))
-        per_pass_proj_cos.append(
-            float(np.dot(dp_fp32, dp_rb) / (n1 * n2)) if (n1 > 0.0 and n2 > 0.0) else 1.0
-        )
+        per_pass_proj_cos.append(_safe_delta_cosine(dp_fp32, dp_rb, n1, n2))
 
     per_pass_abs_err = [abs(a - b) for a, b in zip(per_pass_fp32, per_pass_rb, strict=True)]
     return {
@@ -297,7 +309,12 @@ def check_shared_suh_pack(
             if k0 not in hdr:
                 failures.append(f"{shard.name}: missing {k0}")
                 continue
-            _, _, ref_bytes = read_safetensors_tensor_raw(shard, k0, hdr, data_start)
+            ref_dtype, ref_shape, ref_bytes = read_safetensors_tensor_raw(
+                shard, k0, hdr, data_start
+            )
+            if ref_dtype != "F16":
+                failures.append(f"{shard.name}: expected F16 for {k0}, got {ref_dtype}")
+                continue
             arr0 = np.frombuffer(ref_bytes, dtype=np.float16)
             if not np.all(np.isfinite(arr0)):
                 failures.append(f"{shard.name}: non-finite FP16 in {k0}")
@@ -309,9 +326,12 @@ def check_shared_suh_pack(
                     failures.append(f"{shard.name}: missing {ke}")
                     all_same = False
                     break
-                _, _, eb = read_safetensors_tensor_raw(shard, ke, hdr, data_start)
-                if eb != ref_bytes:
-                    failures.append(f"{shard.name}: {ke} != expert 0 {proj}.suh")
+                e_dtype, e_shape, eb = read_safetensors_tensor_raw(shard, ke, hdr, data_start)
+                if e_dtype != ref_dtype or e_shape != ref_shape or eb != ref_bytes:
+                    failures.append(
+                        f"{shard.name}: {ke} ({e_dtype}, {e_shape}) != expert 0 {proj}.suh "
+                        f"({ref_dtype}, {ref_shape})"
+                    )
                     all_same = False
                     break
             if all_same:
@@ -391,6 +411,7 @@ def verify_derisked_exl3_pack(
     max_removed_frac_err: float = 0.10,
     max_fp8_rel_rms: float = 0.035,
     min_proj_delta_cosine: float = 0.985,
+    expected_directions_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Independently verify an edited Design-B EXL3 candidate pack against its source.
 
@@ -398,9 +419,9 @@ def verify_derisked_exl3_pack(
       1. Target ``layers.{L}.attn.wo_ud.weight`` and ``.weight_scale_inv`` match
          the exact FP32 edit re-quantized to 128x128 OCP E4M3FN Block-FP8.
       2. Directional retention (FP32 vs Block-FP8 readback) and round-trip error
-         satisfy tight bounds.
+         satisfy tight bounds across every pass.
       3. Every non-target tensor in ``dense-00001.safetensors`` is byte-identical
-         to the source pack.
+         to the source pack and candidate shard layout ends cleanly at EOF.
       4. Every EXL3 expert shard, ``dense-00002.safetensors``, and ``dflash2/``
          file is byte-identical (SHA-256 match) to the source pack.
       5. ``24/24`` shared ``gate_proj.suh`` & ``up_proj.suh`` invariant holds.
@@ -412,7 +433,7 @@ def verify_derisked_exl3_pack(
     src_dense = src / "dense-00001.safetensors"
     cand_dense = cand / "dense-00001.safetensors"
     src_hdr, src_start = read_safetensors_header(src_dense)
-    cand_hdr, cand_start = read_safetensors_header(cand_dense)
+    cand_hdr, cand_start = validate_safetensors_file(cand_dense)
 
     src_keys = {k for k in src_hdr if k != "__metadata__"}
     cand_keys = {k for k in cand_hdr if k != "__metadata__"}
@@ -426,6 +447,12 @@ def verify_derisked_exl3_pack(
     target_keys: set[str] = set()
     layer_reports: list[dict[str, Any]] = []
     failures: list[str] = []
+
+    if expected_directions_sha256 is not None and dir_meta["sha256"] != expected_directions_sha256:
+        failures.append(
+            f"directions digest mismatch: loaded {dir_meta['sha256']} != "
+            f"expected {expected_directions_sha256}"
+        )
 
     for layer in layers:
         w_key = f"model.llm.layers.{layer}.attn.wo_ud.weight"
@@ -458,10 +485,10 @@ def verify_derisked_exl3_pack(
         rb_metrics = compute_readback_directional_metrics(
             w_orig, w_edit_fp32, w_readback, pass_dirs
         )
-        if rb_metrics["removed_frac_pass0_abs_err"] > max_removed_frac_err:
+        if rb_metrics["per_pass_max_abs_err"] > max_removed_frac_err:
             failures.append(
-                f"L{layer}: removed_frac_pass0_abs_err="
-                f"{rb_metrics['removed_frac_pass0_abs_err']} > {max_removed_frac_err}"
+                f"L{layer}: per_pass_max_abs_err="
+                f"{rb_metrics['per_pass_max_abs_err']} > {max_removed_frac_err}"
             )
         if rb_metrics["fp8_roundtrip_rel_rms"] > max_fp8_rel_rms:
             failures.append(
@@ -500,6 +527,7 @@ def verify_derisked_exl3_pack(
         non_target_checked += 1
         if dt_s != dt_c or sh_s != sh_c or raw_s != raw_c:
             non_target_mutated.append(key)
+    non_target_matched = non_target_checked - len(non_target_mutated)
     if non_target_mutated:
         failures.append(f"non-target tensors mutated in dense-00001: {non_target_mutated[:5]}")
 
@@ -549,12 +577,23 @@ def verify_derisked_exl3_pack(
         if not suh_report["passed"]:
             failures.extend(suh_report["failures"][:10])
 
-    # Verify checkpoint.json contains zero absolute local filesystem paths
+    # Verify checkpoint.json contains zero local filesystem paths and matches directions digest
     ckpt_p = cand / "checkpoint.json"
     if ckpt_p.is_file():
-        abs_paths = _has_absolute_paths(json.loads(ckpt_p.read_text()))
+        ckpt_obj = json.loads(ckpt_p.read_text())
+        abs_paths = _has_absolute_paths(ckpt_obj)
         if abs_paths:
             failures.append(f"checkpoint.json leaked local paths: {abs_paths[:3]}")
+        recorded_dir_sha = (
+            ckpt_obj.get("dwm_derisk", {}).get("directions_sha256")
+            if isinstance(ckpt_obj, dict) and isinstance(ckpt_obj.get("dwm_derisk"), dict)
+            else None
+        )
+        if recorded_dir_sha is not None and recorded_dir_sha != dir_meta["sha256"]:
+            failures.append(
+                f"checkpoint.json directions_sha256={recorded_dir_sha} != "
+                f"verified directions {dir_meta['sha256']}"
+            )
 
     return {
         "passed": len(failures) == 0,
@@ -565,13 +604,97 @@ def verify_derisked_exl3_pack(
         "source_dense_00001_sha256": sha256_file(src_dense),
         "candidate_dense_00001_sha256": sha256_file(cand_dense),
         "target_tensors_modified": len(target_keys),
-        "non_target_dense_tensors_verified_byte_identical": non_target_checked,
+        "non_target_dense_tensors_checked": non_target_checked,
+        "non_target_dense_tensors_verified_byte_identical": non_target_matched,
         "non_target_dense_tensors_mutated": len(non_target_mutated),
         "untouched_shards_verified": len(untouched_files_checked),
         "untouched_shards_all_identical": all(untouched_files_checked.values()),
         "shared_suh": suh_report,
         "edits": layer_reports,
     }
+
+
+def _validate_receipt_destination(
+    receipt_path: Path,
+    *,
+    src: Path,
+    out: Path,
+    directions_path: Path,
+    battery_path: Path | None,
+) -> Path:
+    """Reject receipt destinations colliding with or aliasing source/candidate pack files."""
+    r_resolved = receipt_path.resolve()
+    if r_resolved.exists() and r_resolved.is_dir():
+        raise ValueError(f"receipt_path cannot be a directory: {receipt_path}")
+    if r_resolved == src or src in r_resolved.parents:
+        raise ValueError(f"receipt_path {receipt_path} overlaps read-only source_pack_dir {src}")
+    if r_resolved == out:
+        raise ValueError(f"receipt_path {receipt_path} equals output_dir {out}")
+    if r_resolved == directions_path:
+        raise ValueError(f"receipt_path {receipt_path} collides with directions_path")
+    if battery_path is not None and r_resolved == battery_path.resolve():
+        raise ValueError(f"receipt_path {receipt_path} collides with battery_path")
+
+    protected_rels: set[Path] = {
+        Path("dense-00001.safetensors"),
+        Path("checkpoint.json"),
+        Path("SHA256SUMS"),
+    }
+    protected_file_inodes: set[tuple[int, int]] = set()
+    for item in src.rglob("*"):
+        rel = item.relative_to(src)
+        protected_rels.add(rel)
+        if item.is_file():
+            st = item.stat()
+            protected_file_inodes.add((st.st_dev, st.st_ino))
+
+    if out in r_resolved.parents:
+        rel = r_resolved.relative_to(out)
+        if rel in protected_rels or (rel.parts and rel.parts[0] == "dflash2"):
+            raise ValueError(f"receipt_path {receipt_path} collides with candidate pack file {rel}")
+        for ancestor in rel.parents:
+            if ancestor != Path(".") and ancestor in protected_rels and (src / ancestor).is_file():
+                raise ValueError(
+                    f"receipt_path {receipt_path} collides with candidate pack file {ancestor}"
+                )
+
+    if out.is_dir():
+        for rel in protected_rels:
+            cand_item = out / rel
+            if cand_item.is_file():
+                st = cand_item.stat()
+                protected_file_inodes.add((st.st_dev, st.st_ino))
+
+    if r_resolved.exists():
+        st = r_resolved.stat()
+        if (st.st_dev, st.st_ino) in protected_file_inodes:
+            raise ValueError(f"receipt_path {receipt_path} aliases a protected pack file")
+
+    return r_resolved
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    """Write UTF-8 text via an exclusively created temp file and atomic replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    replaced = False
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            dir=path.parent,
+            delete=False,
+        ) as f:
+            tmp_path = Path(f.name)
+            f.write(text)
+            f.flush()
+        tmp_path.replace(path)
+        replaced = True
+    finally:
+        if tmp_path is not None and not replaced:
+            tmp_path.unlink(missing_ok=True)
 
 
 def build_derisked_exl3_pack(
@@ -595,10 +718,9 @@ def build_derisked_exl3_pack(
 ) -> dict[str, Any]:
     """Create a new de-risked Design-B EXL3 pack with Block-FP8 ``wo_ud`` edits.
 
-    Never modifies ``source_pack_dir``. Hardlinks (or copies) all untouched
-    EXL3 expert shards, vision shard, DFlash2 drafter, and metadata files,
-    rewriting ONLY ``dense-00001.safetensors`` (plus updated ``checkpoint.json``
-    and ``SHA256SUMS`` if present), then runs independent readback verification.
+    Never modifies ``source_pack_dir``. Builds and verifies the replacement pack
+    in a sibling staging directory first, replacing ``output_dir`` only after
+    independent readback verification succeeds.
     """
     src = Path(source_pack_dir).resolve()
     out = Path(output_dir).resolve()
@@ -606,12 +728,23 @@ def build_derisked_exl3_pack(
         raise FileNotFoundError(f"source pack directory not found: {src}")
     if out == src or src in out.parents or out in src.parents:
         raise ValueError(f"output_dir {out} overlaps read-only source_pack_dir {src}")
-    if out.exists():
-        if not overwrite:
-            raise FileExistsError(f"output_dir already exists (pass overwrite=True): {out}")
-        shutil.rmtree(out)
+    if (out.exists() or out.is_symlink()) and not overwrite:
+        raise FileExistsError(f"output_dir already exists (pass overwrite=True): {out}")
 
     dir_p = Path(directions_path).resolve()
+    raw_r_path = (
+        Path(receipt_path)
+        if receipt_path is not None
+        else out.parent / f"{out.name}.s3-edit-receipt.json"
+    )
+    r_path = _validate_receipt_destination(
+        raw_r_path,
+        src=src,
+        out=out,
+        directions_path=dir_p,
+        battery_path=Path(battery_path) if battery_path is not None else None,
+    )
+
     dirmap, dir_meta = load_directions_map(dir_p)
     layer_list = sorted(int(x) for x in layers)
 
@@ -653,80 +786,122 @@ def build_derisked_exl3_pack(
         raw_tensors[s_key] = ("F32", s_sh, s_new.tobytes())
         fp8_quant_reports[layer] = err_stats or {}
 
-    # 3. Populate candidate directory via hardlink/copy for all untouched files
-    out.mkdir(parents=True, exist_ok=True)
-    link_summary: dict[str, str] = {}
-    for item in sorted(src.iterdir()):
-        name = item.name
-        if name in {"dense-00001.safetensors", "checkpoint.json", "SHA256SUMS"}:
-            continue
-        if item.is_dir():
-            sub_modes = _copy_tree_shared(item, out / name, link_mode)
-            for rel_k, mode in sub_modes.items():
-                link_summary[f"{name}/{rel_k}"] = mode
-        elif item.is_file():
-            link_summary[name] = _link_or_copy(item, out / name, link_mode)
-
-    # 4. Atomically write edited dense-00001.safetensors
-    cand_dense = out / "dense-00001.safetensors"
-    n_written, data_bytes = write_safetensors_raw(cand_dense, raw_tensors, metadata=dense_metadata)
-
-    # 5. Update checkpoint.json cleanly (zero local filesystem paths!)
-    src_ckpt = src / "checkpoint.json"
-    if src_ckpt.is_file():
-        ckpt_data = json.loads(src_ckpt.read_text())
-        ckpt_data["dwm_derisk"] = {
-            "schema": "inkling2-mini.exl3-blockfp8.s3-derisk-edit.v1",
-            "method": (
-                "per-pass consensus column orthogonalization on 128x128 Block-FP8 "
-                "attn.wo_ud.weight: W := W - alpha * sum_p d_p d_p^T W / ||d_p||^2"
-            ),
-            "direction_source": direction_source_label,
-            "directions_sha256": dir_meta["sha256"],
-            "alpha": float(alpha),
-            "layers": layer_list,
-            "target_tensors": len(layer_list),
-            "experts_modified": 0,
-            "dflash2_modified": False,
-        }
-        (out / "checkpoint.json").write_text(json.dumps(ckpt_data, indent=2) + "\n")
-
-    # 6. Update SHA256SUMS if source had one (recompute only changed files, keep untouched exact)
-    src_sums = src / "SHA256SUMS"
-    if src_sums.is_file():
-        updated_lines: list[str] = []
-        for line in src_sums.read_text().splitlines():
-            if not line.strip():
+    # 3-7. Build and independently verify in a sibling staging directory before replacing `out`
+    out.parent.mkdir(parents=True, exist_ok=True)
+    staging_dir = Path(tempfile.mkdtemp(prefix=f".{out.name}.staging-", dir=out.parent))
+    swapped = False
+    try:
+        link_summary: dict[str, str] = {}
+        for item in sorted(src.iterdir()):
+            name = item.name
+            if name in {"dense-00001.safetensors", "checkpoint.json", "SHA256SUMS"}:
                 continue
-            parts = line.split(None, 1)
-            if len(parts) != 2:
-                updated_lines.append(line)
-                continue
-            old_hash, fname = parts[0], parts[1].lstrip("*").strip()
-            target_f = out / fname
-            if fname in {"dense-00001.safetensors", "checkpoint.json"} and target_f.is_file():
-                new_hash = sha256_file(target_f).split(":", 1)[1]
-                updated_lines.append(f"{new_hash}  {fname}")
+            if item.is_dir():
+                sub_modes = _copy_tree_shared(item, staging_dir / name, link_mode)
+                for rel_k, mode in sub_modes.items():
+                    link_summary[f"{name}/{rel_k}"] = mode
+            elif item.is_file():
+                link_summary[name] = _link_or_copy(item, staging_dir / name, link_mode)
+
+        # 4. Atomically write edited dense-00001.safetensors
+        cand_dense = staging_dir / "dense-00001.safetensors"
+        n_written, data_bytes = write_safetensors_raw(
+            cand_dense, raw_tensors, metadata=dense_metadata
+        )
+
+        # 5. Update checkpoint.json cleanly (zero local filesystem paths!)
+        src_ckpt = src / "checkpoint.json"
+        if src_ckpt.is_file():
+            ckpt_data = json.loads(src_ckpt.read_text())
+            ckpt_data["dwm_derisk"] = {
+                "schema": "inkling2-mini.exl3-blockfp8.s3-derisk-edit.v1",
+                "method": (
+                    "sequential per-pass consensus column orthogonalization on 128x128 Block-FP8 "
+                    "attn.wo_ud.weight: for each pass p in order, "
+                    "W <- W - alpha * d_p (d_p^T W) / ||d_p||^2"
+                ),
+                "direction_source": direction_source_label,
+                "directions_sha256": dir_meta["sha256"],
+                "alpha": float(alpha),
+                "layers": layer_list,
+                "target_tensors": len(layer_list),
+                "experts_modified": 0,
+                "dflash2_modified": False,
+            }
+            (staging_dir / "checkpoint.json").write_text(json.dumps(ckpt_data, indent=2) + "\n")
+
+        # 6. Update SHA256SUMS if source had one (recompute only changed files, normalize ./)
+        src_sums = src / "SHA256SUMS"
+        if src_sums.is_file():
+            updated_lines: list[str] = []
+            for line in src_sums.read_text().splitlines():
+                if not line.strip():
+                    continue
+                parts = line.split(None, 1)
+                if len(parts) != 2:
+                    updated_lines.append(line)
+                    continue
+                old_hash, rest = parts[0], parts[1]
+                is_binary = rest.startswith("*")
+                fname = (rest[1:] if is_binary else rest).strip()
+                norm_name = posixpath.normpath(fname.replace("\\", "/"))
+                target_f = staging_dir / norm_name
+                if (
+                    norm_name in {"dense-00001.safetensors", "checkpoint.json"}
+                    and target_f.is_file()
+                ):
+                    new_hash = sha256_file(target_f).split(":", 1)[1]
+                    if is_binary:
+                        updated_lines.append(f"{new_hash} *{fname}")
+                    else:
+                        updated_lines.append(f"{new_hash}  {fname}")
+                else:
+                    updated_lines.append(
+                        f"{old_hash} *{fname}" if is_binary else f"{old_hash}  {fname}"
+                    )
+            (staging_dir / "SHA256SUMS").write_text("\n".join(updated_lines) + "\n")
+
+        # 7. Independent readback verification on staged pack (fail closed!)
+        verification = verify_derisked_exl3_pack(
+            source_pack_dir=src,
+            candidate_pack_dir=staging_dir,
+            directions_path=dir_p,
+            layers=layer_list,
+            alpha=alpha,
+            loop_start=loop_start,
+            loop_end=loop_end,
+            num_passes=num_passes,
+            verify_shared_suh=verify_shared_suh,
+            expected_exl3_layers=expected_exl3_layers,
+            num_experts=num_experts,
+            expected_directions_sha256=dir_meta["sha256"],
+        )
+        if not verification["passed"]:
+            raise RuntimeError(
+                f"readback verification FAILED for {out}: {verification['failures']}"
+            )
+
+        # 8. Commit staged pack to `out` only after verification succeeds
+        if out.exists() or out.is_symlink():
+            backup_dir = Path(tempfile.mkdtemp(prefix=f".{out.name}.backup-", dir=out.parent))
+            backup_dir.rmdir()
+            out.rename(backup_dir)
+            try:
+                staging_dir.rename(out)
+                swapped = True
+            except BaseException:
+                backup_dir.rename(out)
+                raise
+            if backup_dir.is_dir() and not backup_dir.is_symlink():
+                shutil.rmtree(backup_dir)
             else:
-                updated_lines.append(f"{old_hash}  {fname}")
-        (out / "SHA256SUMS").write_text("\n".join(updated_lines) + "\n")
-
-    # 7. Independent readback verification (fail closed!)
-    verification = verify_derisked_exl3_pack(
-        source_pack_dir=src,
-        candidate_pack_dir=out,
-        directions_path=dir_p,
-        layers=layer_list,
-        alpha=alpha,
-        loop_start=loop_start,
-        loop_end=loop_end,
-        num_passes=num_passes,
-        verify_shared_suh=verify_shared_suh,
-        expected_exl3_layers=expected_exl3_layers,
-        num_experts=num_experts,
-    )
-    if not verification["passed"]:
-        raise RuntimeError(f"readback verification FAILED for {out}: {verification['failures']}")
+                backup_dir.unlink(missing_ok=True)
+        else:
+            staging_dir.rename(out)
+            swapped = True
+    finally:
+        if not swapped and staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
 
     receipt: dict[str, Any] = {
         "schema": "inkling2-mini.exl3-blockfp8.s3-derisk-edit.v1",
@@ -744,7 +919,7 @@ def build_derisked_exl3_pack(
             "F32 weight_scale_inv in dense-00001.safetensors)"
         ),
         "edit_method": (
-            "per-pass consensus column orthogonalization in FP32 + deterministic "
+            "sequential per-pass consensus column orthogonalization in FP32 + deterministic "
             "128x128 OCP E4M3FN Block-FP8 requantization; zero EXL3 expert or "
             "non-target dense tensor changes"
         ),
@@ -758,13 +933,7 @@ def build_derisked_exl3_pack(
         "verification": verification,
     }
 
-    r_path = (
-        Path(receipt_path)
-        if receipt_path is not None
-        else out.parent / f"{out.name}.s3-edit-receipt.json"
-    )
-    r_path.parent.mkdir(parents=True, exist_ok=True)
-    r_path.write_text(json.dumps(receipt, indent=2) + "\n")
+    _write_text_atomic(r_path, json.dumps(receipt, indent=2) + "\n")
     receipt["receipt_path"] = str(r_path)
     return receipt
 

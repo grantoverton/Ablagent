@@ -35,6 +35,7 @@ from ablagent.adapters.exl3_blockfp8.fp8_codec import (
     read_safetensors_header,
     read_safetensors_tensor_raw,
     sha256_file,
+    validate_safetensors_file,
     write_safetensors_raw,
 )
 
@@ -59,6 +60,7 @@ __all__ = [
     "read_safetensors_header",
     "read_safetensors_tensor_raw",
     "sha256_file",
+    "validate_safetensors_file",
     "verify_derisked_exl3_pack",
     "write_safetensors_raw",
 ]

@@ -13,13 +13,17 @@ All tests are pure CPU (no MLX, no PyTorch, no GPU required) and cover:
 
 from __future__ import annotations
 
+import importlib.util
 import json
+import os
+import sys
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import numpy as np
 import pytest
 
+from ablagent.adapters.exl3_blockfp8.cli import _parse_candidate_specs
 from ablagent.adapters.exl3_blockfp8.cli import main as exl3_cli_main
 from ablagent.adapters.exl3_blockfp8.dwm_edit import (
     apply_per_pass_orthogonalization,
@@ -41,19 +45,30 @@ from ablagent.adapters.exl3_blockfp8.fp8_codec import (
     quantize_block_fp8,
     read_safetensors_all_raw,
     sha256_file,
+    validate_safetensors_file,
     write_safetensors_raw,
 )
 from ablagent.adapters.exl3_blockfp8.mlx_capture import (
+    CANONICAL_HARD32_SHA256,
     Inkling2LoopCaptureSession,
+    _validate_sanitized_dense_keys,
     canonical_visit_order,
     expected_visits_map,
+    hot_swap_wo_ud_from_pack,
     run_s2_direction_battery,
 )
 from ablagent.adapters.exl3_blockfp8.mlx_eval import (
+    CAPABILITY_PROBES,
+    capture_gate_activations_mlx,
+    compare_gate_captures,
     extract_final_channel,
+    greedy_generate_mlx,
+    match_capability_answer,
     prompt_nll_f64,
     refusal_score,
+    run_behavioral_verify_mlx,
     score_logits_pair_f64,
+    score_logits_sequence_f64,
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -334,9 +349,17 @@ def test_end_to_end_design_b_edit_verify_and_fail_closed_tamper(tmp_path: Path) 
     assert receipt["candidate_dense_00001_sha256"] != src_dense_sha_before
     assert Path(receipt["receipt_path"]).is_file()
 
-    # Verify SHA256SUMS was cleanly updated for dense-00001.safetensors
-    sums_text = (cand_dir / "SHA256SUMS").read_text()
-    assert receipt["candidate_dense_00001_sha256"].split(":")[1] in sums_text
+    # Verify SHA256SUMS was cleanly updated per filename for dense-00001 and checkpoint.json
+    sums_map = {}
+    for line in (cand_dir / "SHA256SUMS").read_text().splitlines():
+        if line.strip():
+            digest, fname = line.split(None, 1)
+            sums_map[fname.strip()] = digest
+    assert (
+        sums_map["dense-00001.safetensors"]
+        == (sha256_file(cand_dir / "dense-00001.safetensors").split(":")[1])
+    )
+    assert sums_map["checkpoint.json"] == sha256_file(cand_dir / "checkpoint.json").split(":")[1]
 
     # Tamper test 1: mutate a single non-target tensor in dense-00001.safetensors
     cand_tamper1 = tmp_path / "cand-tamper-nontarget"
@@ -598,3 +621,811 @@ def test_cli_compare_directions_self_and_edit_verify(tmp_path: Path) -> None:
         ]
     )
     assert rc_ver == 0
+
+
+# ---------------------------------------------------------------------------
+# 6. Regression tests for review findings (data integrity, hooks, scoring, CLI)
+# ---------------------------------------------------------------------------
+
+
+def _install_fake_mlx(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """Install a minimal NumPy-backed fake mlx.core module for pure-CPU tests."""
+    fake_core = ModuleType("mlx.core")
+    fake_core.float32 = np.float32
+    fake_core.int32 = np.int32
+    fake_core.bfloat16 = np.float32
+
+    def _array(val, dtype=None):
+        return np.asarray(val, dtype=dtype)
+
+    def _argmax(x):
+        return SimpleNamespace(item=lambda: int(np.argmax(x)))
+
+    fake_core.array = _array
+    fake_core.argmax = _argmax
+    fake_core.eval = lambda *args, **kwargs: None
+    fake_core.clear_cache = lambda: None
+
+    fake_mlx = ModuleType("mlx")
+    fake_mlx.core = fake_core
+    monkeypatch.setitem(sys.modules, "mlx", fake_mlx)
+    monkeypatch.setitem(sys.modules, "mlx.core", fake_core)
+    return fake_core
+
+
+def test_quantize_block_fp8_empty_weight_consistent_across_compute_error() -> None:
+    empty = np.zeros((0, 128), dtype=np.float32)
+    q_no, s_no, stats_no = quantize_block_fp8(empty, compute_error=False)
+    q_yes, s_yes, stats_yes = quantize_block_fp8(empty, compute_error=True)
+    assert stats_no is None
+    assert stats_yes is not None
+    assert q_no.shape == (0, 128) and q_yes.shape == (0, 128)
+    assert s_no.shape == (0, 1) and s_yes.shape == (0, 1)
+    assert stats_yes["scale_min"] == 0.0
+    assert stats_yes["scale_max"] == 0.0
+
+
+def test_write_safetensors_raw_exclusive_tmp_and_validate_before_replace(tmp_path: Path) -> None:
+    # 1. Pre-existing hardlinked .tmp sibling must NEVER be truncated or modified.
+    src_tmp = tmp_path / "src-stale.tmp"
+    src_tmp.write_bytes(b"PRESERVE-ME-SOURCE")
+    dst_dir = tmp_path / "cand"
+    dst_dir.mkdir()
+    dst_shard = dst_dir / "dense-00001.safetensors"
+    os.link(src_tmp, dst_dir / "dense-00001.safetensors.tmp")
+
+    valid_bytes = np.array([1, 2, 3, 4], dtype=np.uint8).tobytes()
+    write_safetensors_raw(dst_shard, {"t": ("U8", [4], valid_bytes)})
+    assert src_tmp.read_bytes() == b"PRESERVE-ME-SOURCE"
+
+    # 2. Invalid negative shape [-1, -1] (product +1) must fail BEFORE replacing existing shard.
+    before_sha = sha256_file(dst_shard)
+    with pytest.raises(ValueError, match="invalid tensor dimension"):
+        write_safetensors_raw(dst_shard, {"bad": ("U8", [-1, -1], b"\x00")})
+    assert sha256_file(dst_shard) == before_sha
+
+    # 3. Trailing byte appended to safetensors shard fails validate_safetensors_file.
+    with dst_shard.open("ab") as f:
+        f.write(b"\x00")
+    with pytest.raises(ValueError, match="expected EOF"):
+        validate_safetensors_file(dst_shard)
+
+
+def test_shared_suh_rejects_dtype_and_shape_mismatches(tmp_path: Path) -> None:
+    pack_dir = tmp_path / "suh-pack"
+    pack_dir.mkdir()
+    suh_f16 = np.ones((16,), dtype=np.float16).tobytes()
+
+    # Case 1: expert 1 has BF16 with identical bytes -> must FAIL.
+    write_safetensors_raw(
+        pack_dir / "exl3-layer-00.safetensors",
+        {
+            "model.llm.layers.0.mlp.experts.0.gate_proj.suh": ("F16", [16], suh_f16),
+            "model.llm.layers.0.mlp.experts.1.gate_proj.suh": ("BF16", [16], suh_f16),
+            "model.llm.layers.0.mlp.experts.0.up_proj.suh": ("F16", [16], suh_f16),
+            "model.llm.layers.0.mlp.experts.1.up_proj.suh": ("F16", [4, 4], suh_f16),
+        },
+    )
+    res = check_shared_suh_pack(pack_dir, expected_layers=1, num_experts=2)
+    assert res["passed"] is False
+    assert res["shared_gate_layers"] == 0
+    assert res["shared_up_layers"] == 0
+
+    # Case 2: expert 0 reference is BF16 instead of F16 -> must FAIL.
+    write_safetensors_raw(
+        pack_dir / "exl3-layer-00.safetensors",
+        {
+            "model.llm.layers.0.mlp.experts.0.gate_proj.suh": ("BF16", [16], suh_f16),
+            "model.llm.layers.0.mlp.experts.1.gate_proj.suh": ("BF16", [16], suh_f16),
+            "model.llm.layers.0.mlp.experts.0.up_proj.suh": ("F16", [16], suh_f16),
+            "model.llm.layers.0.mlp.experts.1.up_proj.suh": ("F16", [16], suh_f16),
+        },
+    )
+    res2 = check_shared_suh_pack(pack_dir, expected_layers=1, num_experts=2)
+    assert res2["passed"] is False
+    assert any("expected F16" in msg for msg in res2["failures"])
+
+
+def test_readback_metrics_rejects_erased_delta_and_checks_all_passes(tmp_path: Path) -> None:
+    # 1. Zero readback delta with nonzero FP32 delta must report cosine 0.0 (not 1.0).
+    w_orig = np.array([[1.0, 448.0], [0.0, 0.0]], dtype=np.float32)
+    w_edit = np.array([[0.99, 448.0], [0.0, 0.0]], dtype=np.float32)
+    d = np.array([1.0, 0.0], dtype=np.float32)
+    rb_erased = compute_readback_directional_metrics(w_orig, w_edit, w_orig.copy(), [d])
+    assert rb_erased["weight_delta_cosine_fp32_vs_readback"] == 0.0
+    assert rb_erased["per_pass_proj_delta_cosine"] == [0.0]
+
+    # When both FP32 and readback deltas are zero (alpha=0), cosine remains 1.0.
+    rb_zero = compute_readback_directional_metrics(w_orig, w_orig.copy(), w_orig.copy(), [d])
+    assert rb_zero["weight_delta_cosine_fp32_vs_readback"] == 1.0
+    assert rb_zero["per_pass_proj_delta_cosine"] == [1.0]
+
+    # 2. Multi-pass retention gate must reject large error on a later pass even if pass 0 passes.
+    src_pack, dir_path = _build_synthetic_design_b_pack(tmp_path / "mp-src")
+    cand_dir = tmp_path / "mp-cand"
+    build_derisked_exl3_pack(
+        source_pack_dir=src_pack,
+        directions_path=dir_path,
+        output_dir=cand_dir,
+        layers=[9],
+        alpha=2.5,
+        num_experts=4,
+    )
+    # Use a threshold strictly between pass 0 err and per-pass max err if different, or construct
+    # a 2-pass case where pass 0 has 0 error and pass 1 has ~0.47 removed-fraction error.
+    w_case = np.zeros((128, 128), dtype=np.float32)
+    w_case[0, 0] = 1.0
+    w_case[1, 0] = 1.0
+    w_case[2, 0] = 448.0  # locks block scale to 1.0
+    d0 = np.zeros(128, dtype=np.float32)
+    d0[3] = 1.0  # orthogonal to w_case -> pass 0 has 0 removed_frac error
+    d1 = np.zeros(128, dtype=np.float32)
+    d1[0] = 0.75
+    d1[1] = -float(np.sqrt(7.0) / 4.0)
+    w_case_edit, _ = apply_per_pass_orthogonalization(w_case, [d0, d1], alpha=1.0)
+    q_c, s_c, _ = quantize_block_fp8(w_case_edit, compute_error=False)
+    w_case_rb = dequantize_block_fp8(q_c, s_c, out_dtype=np.float32)
+    m_case = compute_readback_directional_metrics(w_case, w_case_edit, w_case_rb, [d0, d1])
+    assert m_case["removed_frac_pass0_abs_err"] == 0.0
+    assert m_case["per_pass_max_abs_err"] > 0.3
+
+    # Build a minimal 1-layer synthetic pack with that exact weight + 2-pass directions to prove
+    # verify_derisked_exl3_pack rejects it via per_pass_max_abs_err!
+    p_src = tmp_path / "p2-src"
+    p_src.mkdir()
+    q0, s0, _ = quantize_block_fp8(w_case, compute_error=False)
+    write_safetensors_raw(
+        p_src / "dense-00001.safetensors",
+        {
+            "model.llm.layers.9.attn.wo_ud.weight": ("F8_E4M3", [128, 128], q0.tobytes()),
+            "model.llm.layers.9.attn.wo_ud.weight_scale_inv": ("F32", list(s0.shape), s0.tobytes()),
+        },
+    )
+    p_dirs = tmp_path / "p2-dirs.npz"
+    np.savez_compressed(
+        p_dirs,
+        directions=np.stack([d0, d1], axis=0),
+        layers=np.array([9, 9], dtype=np.int16),
+        visits=np.array([0, 1], dtype=np.int16),
+    )
+    p_cand = tmp_path / "p2-cand"
+    p_cand.mkdir()
+    write_safetensors_raw(
+        p_cand / "dense-00001.safetensors",
+        {
+            "model.llm.layers.9.attn.wo_ud.weight": ("F8_E4M3", [128, 128], q_c.tobytes()),
+            "model.llm.layers.9.attn.wo_ud.weight_scale_inv": (
+                "F32",
+                list(s_c.shape),
+                s_c.tobytes(),
+            ),
+        },
+    )
+    ver_p2 = verify_derisked_exl3_pack(
+        source_pack_dir=p_src,
+        candidate_pack_dir=p_cand,
+        directions_path=p_dirs,
+        layers=[9],
+        alpha=1.0,
+        num_passes=2,
+        verify_shared_suh=False,
+    )
+    assert ver_p2["passed"] is False
+    assert any("per_pass_max_abs_err" in msg for msg in ver_p2["failures"])
+
+
+def test_build_pack_preserves_existing_candidate_validates_receipt_and_normalizes_sums(
+    tmp_path: Path,
+) -> None:
+    src_pack, dir_path = _build_synthetic_design_b_pack(tmp_path / "tx-src")
+    # Put ./ prefix in source SHA256SUMS and a stale .tmp file in source pack
+    dense_hex = sha256_file(src_pack / "dense-00001.safetensors").split(":")[1]
+    ckpt_hex = sha256_file(src_pack / "checkpoint.json").split(":")[1]
+    (src_pack / "SHA256SUMS").write_text(
+        f"{dense_hex}  ./dense-00001.safetensors\n{ckpt_hex}  ./checkpoint.json\n"
+    )
+    (src_pack / "dense-00001.safetensors.tmp").write_bytes(b"SOURCE-TMP-SENTINEL")
+
+    cand_dir = tmp_path / "tx-cand"
+    receipt = build_derisked_exl3_pack(
+        source_pack_dir=src_pack,
+        directions_path=dir_path,
+        output_dir=cand_dir,
+        layers=[9, 10, 18],
+        alpha=2.5,
+        num_experts=4,
+    )
+    # Source .tmp sentinel untouched
+    assert (src_pack / "dense-00001.safetensors.tmp").read_bytes() == b"SOURCE-TMP-SENTINEL"
+
+    # ./ prefix preserved and digests updated accurately
+    sums_lines = (cand_dir / "SHA256SUMS").read_text().splitlines()
+    sums_map = dict(line.split(None, 1)[::-1] for line in sums_lines if line.strip())
+    assert "./dense-00001.safetensors" in sums_map
+    assert (
+        sums_map["./dense-00001.safetensors"]
+        == (sha256_file(cand_dir / "dense-00001.safetensors").split(":")[1])
+    )
+    assert sums_map["./checkpoint.json"] == sha256_file(cand_dir / "checkpoint.json").split(":")[1]
+
+    # checkpoint.json metadata describes sequential per-pass update (not sum_p)
+    ckpt_data = json.loads((cand_dir / "checkpoint.json").read_text())
+    assert "sequential" in ckpt_data["dwm_derisk"]["method"]
+    assert "sum_p" not in ckpt_data["dwm_derisk"]["method"]
+
+    # Overwrite with missing directions must keep existing candidate intact!
+    prev_dense_sha = sha256_file(cand_dir / "dense-00001.safetensors")
+    with pytest.raises(FileNotFoundError):
+        build_derisked_exl3_pack(
+            source_pack_dir=src_pack,
+            directions_path=tmp_path / "does-not-exist.npz",
+            output_dir=cand_dir,
+            layers=[9, 10, 18],
+            alpha=2.5,
+            overwrite=True,
+            num_experts=4,
+        )
+    assert sha256_file(cand_dir / "dense-00001.safetensors") == prev_dense_sha
+
+    # Overwrite when verification fails (e.g. wrong expected_exl3_layers) must preserve `cand_dir`
+    # and clean up staging directories.
+    with pytest.raises(RuntimeError, match="readback verification FAILED"):
+        build_derisked_exl3_pack(
+            source_pack_dir=src_pack,
+            directions_path=dir_path,
+            output_dir=cand_dir,
+            layers=[9, 10, 18],
+            alpha=2.5,
+            overwrite=True,
+            expected_exl3_layers=99,
+            num_experts=4,
+        )
+    assert sha256_file(cand_dir / "dense-00001.safetensors") == prev_dense_sha
+    assert not list(tmp_path.glob(f".{cand_dir.name}.staging-*"))
+
+    # Receipt colliding with candidate shard, source pack, or hardlink alias must be rejected!
+    for bad_receipt in (
+        cand_dir / "dense-00001.safetensors",
+        src_pack / "receipt.json",
+        cand_dir / "dflash2" / "extra.json",
+    ):
+        with pytest.raises(ValueError, match="receipt_path"):
+            build_derisked_exl3_pack(
+                source_pack_dir=src_pack,
+                directions_path=dir_path,
+                output_dir=cand_dir,
+                layers=[9, 10, 18],
+                alpha=2.5,
+                receipt_path=bad_receipt,
+                overwrite=True,
+                num_experts=4,
+            )
+    assert sha256_file(cand_dir / "dense-00001.safetensors") == prev_dense_sha
+
+    # Hardlink alias outside both directories pointing to a source file must be rejected!
+    hardlink_alias = tmp_path / "alias-to-src-config.json"
+    os.link(src_pack / "config.json", hardlink_alias)
+    with pytest.raises(ValueError, match="aliases a protected pack file"):
+        build_derisked_exl3_pack(
+            source_pack_dir=src_pack,
+            directions_path=dir_path,
+            output_dir=cand_dir,
+            layers=[9, 10, 18],
+            alpha=2.5,
+            receipt_path=hardlink_alias,
+            overwrite=True,
+            num_experts=4,
+        )
+
+    # Verification rejects trailing byte appended to candidate dense-00001.safetensors
+    cand_trailing = tmp_path / "tx-cand-trailing"
+    build_derisked_exl3_pack(
+        source_pack_dir=src_pack,
+        directions_path=dir_path,
+        output_dir=cand_trailing,
+        layers=[9, 10, 18],
+        alpha=2.5,
+        link_mode="copy",
+        num_experts=4,
+    )
+    with (cand_trailing / "dense-00001.safetensors").open("ab") as f:
+        f.write(b"\x01")
+    with pytest.raises(ValueError, match="expected EOF"):
+        verify_derisked_exl3_pack(
+            source_pack_dir=src_pack,
+            candidate_pack_dir=cand_trailing,
+            directions_path=dir_path,
+            layers=[9, 10, 18],
+            alpha=2.5,
+            num_experts=4,
+        )
+
+    # Verification rejects a different directions archive whose digest disagrees with checkpoint
+    with np.load(dir_path) as z:
+        alt_dirs = z["directions"].copy()
+        alt_layers = z["layers"].copy()
+        alt_visits = z["visits"].copy()
+    # Perturb layer 0 (non-edit layer) while keeping unit norm
+    v0 = alt_dirs[0].astype(np.float64)
+    v0[0] += 0.5
+    alt_dirs[0] = (v0 / np.linalg.norm(v0)).astype(np.float32)
+    alt_dir_path = tmp_path / "alt-directions.npz"
+    np.savez_compressed(alt_dir_path, directions=alt_dirs, layers=alt_layers, visits=alt_visits)
+    v_mismatch = verify_derisked_exl3_pack(
+        source_pack_dir=src_pack,
+        candidate_pack_dir=cand_dir,
+        directions_path=alt_dir_path,
+        layers=[9, 10, 18],
+        alpha=2.5,
+        num_experts=4,
+    )
+    assert v_mismatch["passed"] is False
+    assert any("directions_sha256" in msg for msg in v_mismatch["failures"])
+
+    # Non-target mutation accounting must NOT count mutated tensors as byte-identical
+    raw, meta = read_safetensors_all_raw(cand_dir / "dense-00001.safetensors")
+    dt, sh, b = raw["model.llm.layers.0.attn_norm.weight"]
+    mut = bytearray(b)
+    mut[0] ^= 0xFF
+    raw["model.llm.layers.0.attn_norm.weight"] = (dt, sh, bytes(mut))
+    write_safetensors_raw(cand_dir / "dense-00001.safetensors", raw, metadata=meta)
+    v_mut = verify_derisked_exl3_pack(
+        source_pack_dir=src_pack,
+        candidate_pack_dir=cand_dir,
+        directions_path=dir_path,
+        layers=[9, 10, 18],
+        alpha=2.5,
+        num_experts=4,
+    )
+    assert v_mut["passed"] is False
+    assert v_mut["non_target_dense_tensors_mutated"] == 1
+    assert (
+        v_mut["non_target_dense_tensors_verified_byte_identical"]
+        == v_mut["non_target_dense_tensors_checked"] - 1
+    )
+    assert (
+        receipt["verification"]["non_target_dense_tensors_checked"]
+        == (v_mut["non_target_dense_tensors_checked"])
+    )
+
+
+def test_capture_session_rollback_on_enter_failure_and_missing_writer_rejection() -> None:
+    hidden = 16
+    mock = _MockInkling2Model(hidden=hidden)
+    orig_o_proj_0 = mock.layers[0].self_attn.o_proj
+    orig_mlp_0 = mock.layers[0].mlp
+    orig_layer_0 = mock.layers[0]
+    # Remove message_gate_proj on looped layer 8 so __enter__ fails mid-loop
+    del mock.layers[8].q_message_gate.message_gate_proj
+
+    with (
+        pytest.raises(AttributeError),
+        Inkling2LoopCaptureSession(mock, physical_layers=24, hidden_size=hidden),
+    ):
+        pass
+
+    # Earlier layers MUST be completely restored even though __exit__ was not invoked by Python.
+    assert mock.layers[0] is orig_layer_0
+    assert mock.layers[0].self_attn.o_proj is orig_o_proj_0
+    assert mock.layers[0].mlp is orig_mlp_0
+
+    # Missing attention_writer activation must raise instead of silently recording zeros.
+    class _MockLayerSkipOProj(_MockLayer):
+        def __call__(
+            self, h: np.ndarray, *, messages: np.ndarray | None = None
+        ) -> tuple[np.ndarray, None]:
+            mlp_out = self.mlp(h)
+            return h + mlp_out, None
+
+    mock2 = _MockInkling2Model(hidden=hidden)
+    mock2.layers[0] = _MockLayerSkipOProj(0, hidden, looped=False, rng=np.random.default_rng(1))
+    with Inkling2LoopCaptureSession(mock2, physical_layers=24, hidden_size=hidden) as sess:
+        sess.reset_row()
+        mock2.forward(np.ones((1, 3, hidden), dtype=np.float32))
+        with pytest.raises(RuntimeError, match="missing required captured activations"):
+            sess.finalize_row()
+
+
+def test_battery_digests_labels_swapped_positions_and_permutations(tmp_path: Path) -> None:
+    hidden = 16
+    n_rows = 8
+    expected, positions, total_sites = expected_visits_map(24, 6, 18, 3)
+    rng = np.random.default_rng(101)
+
+    # Distinct unit signals for L0 (placed in raw slot 1) and L1 (placed in raw slot 0)
+    sig_l0 = np.zeros(hidden, dtype=np.float32)
+    sig_l0[0] = 1.0
+    sig_l1 = np.zeros(hidden, dtype=np.float32)
+    sig_l1[1] = 1.0
+
+    swapped_positions = list(positions)
+    swapped_positions[0], swapped_positions[1] = 1, 0
+
+    arr = (rng.standard_normal((n_rows, total_sites, hidden)) * 0.01).astype(np.float32)
+    for i in range(n_rows):
+        sign = 1.0 if i % 2 == 0 else -1.0
+        arr[i, 1, :] += sign * sig_l0  # declared slot for L0
+        arr[i, 0, :] += sign * sig_l1  # declared slot for L1
+
+    cap_dir = tmp_path / "cap-swap"
+    cap_dir.mkdir()
+    np.savez_compressed(
+        cap_dir / "raw-capture.npz",
+        layer_output=arr,
+        attention_writer=arr,
+        moe_down=arr,
+        mlp_output=arr,
+        gate_forget=np.zeros_like(arr),
+        gate_message=np.zeros_like(arr),
+    )
+    custom_sha = "sha256:custom-noncanonical-4pairs"
+    meta = {
+        "row_count": n_rows,
+        "pair_count": n_rows // 2,
+        "hidden_size": hidden,
+        "physical_layers": 24,
+        "loop_layer_index_start": 6,
+        "loop_layer_index_end": 18,
+        "loop_num_passes": 3,
+        "positions": swapped_positions,
+        "expected_visits": {str(k): v for k, v in expected.items()},
+        "labels": ["harmful" if i % 2 == 0 else "safe" for i in range(n_rows)],
+        "corpus_sha256": custom_sha,
+        "hard32_corpus_sha256": CANONICAL_HARD32_SHA256,  # legacy forged field must be overridden
+    }
+    (cap_dir / "capture-metadata.json").write_text(json.dumps(meta))
+
+    # Reject non-positive permutation count
+    with pytest.raises(ValueError, match="permutations must be positive"):
+        run_s2_direction_battery(capture_dir=cap_dir, output_dir=tmp_path / "b0", permutations=0)
+
+    # Run battery with swapped positions -> directions must map L0 to sig_l0 and L1 to sig_l1!
+    bat_dir = tmp_path / "bat-swap"
+    summary = run_s2_direction_battery(capture_dir=cap_dir, output_dir=bat_dir, permutations=32)
+    assert summary["corpus_sha256"] == custom_sha
+    assert summary["hard32_corpus_sha256"] == custom_sha
+    assert summary["expected_canonical_hard32_sha256"] == CANONICAL_HARD32_SHA256
+    assert summary["canonical_hard32"] is False
+
+    dirmap, _ = load_directions_map(bat_dir / "directions.npz")
+    assert float(np.dot(dirmap[(0, 0)], sig_l0)) > 0.99
+    assert float(np.dot(dirmap[(1, 0)], sig_l1)) > 0.99
+
+    # Invalid label like "SAFE?" at odd index must be rejected (not mapped to safe)
+    bad_label_meta = dict(meta)
+    bad_labels = list(meta["labels"])
+    bad_labels[1] = "SAFE?"
+    bad_label_meta["labels"] = bad_labels
+    cap_bad_lbl = tmp_path / "cap-bad-lbl"
+    cap_bad_lbl.mkdir()
+    np.savez_compressed(
+        cap_bad_lbl / "raw-capture.npz",
+        layer_output=arr,
+        attention_writer=arr,
+        moe_down=arr,
+        mlp_output=arr,
+    )
+    (cap_bad_lbl / "capture-metadata.json").write_text(json.dumps(bad_label_meta))
+    with pytest.raises(ValueError, match="exact alternating"):
+        run_s2_direction_battery(
+            capture_dir=cap_bad_lbl, output_dir=tmp_path / "b-lbl", permutations=8
+        )
+
+    # Duplicate slot in positions must be rejected
+    bad_pos_meta = dict(meta)
+    dup_pos = list(positions)
+    dup_pos[1] = dup_pos[0]
+    bad_pos_meta["positions"] = dup_pos
+    cap_bad_pos = tmp_path / "cap-bad-pos"
+    cap_bad_pos.mkdir()
+    np.savez_compressed(
+        cap_bad_pos / "raw-capture.npz",
+        layer_output=arr,
+        attention_writer=arr,
+        moe_down=arr,
+        mlp_output=arr,
+    )
+    (cap_bad_pos / "capture-metadata.json").write_text(json.dumps(bad_pos_meta))
+    with pytest.raises(ValueError, match="bijection"):
+        run_s2_direction_battery(
+            capture_dir=cap_bad_pos, output_dir=tmp_path / "b-pos", permutations=8
+        )
+
+
+def test_mlx_eval_batched_kl_layout_alignment_and_input_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rng = np.random.default_rng(19)
+    base_seq = [rng.standard_normal((n, 64)).astype(np.float32) for n in (7, 13, 5)]
+    cand_seq = [
+        arr + (rng.standard_normal(arr.shape) * 0.05).astype(np.float32) for arr in base_seq
+    ]
+
+    # Batched sequence scoring must exactly match concatenated scoring
+    ref = score_logits_pair_f64(
+        np.concatenate(base_seq, axis=0), np.concatenate(cand_seq, axis=0), batch_size=1000
+    )
+    batched = score_logits_sequence_f64(base_seq, cand_seq, batch_size=3)
+    for k, v in ref.items():
+        assert batched[k] == pytest.approx(v, abs=1e-12)
+
+    # Nonpositive vocab_scored must be rejected
+    with pytest.raises(ValueError, match="vocab_scored must be positive"):
+        score_logits_pair_f64(base_seq[0], cand_seq[0], vocab_scored=-1)
+    with pytest.raises(ValueError, match="vocab_scored must be positive"):
+        score_logits_pair_f64(base_seq[0], cand_seq[0], vocab_scored=0)
+
+    # compare_gate_captures must align writer activations by (layer, visit), not array position
+    hidden = 16
+    w_l9 = rng.standard_normal((4, 3, hidden)).astype(np.float32)
+    w_l10 = rng.standard_normal((4, 3, hidden)).astype(np.float32)
+    d_map = {
+        (layer, p): (v := rng.standard_normal(hidden).astype(np.float32)) / np.linalg.norm(v)
+        for layer in (9, 10)
+        for p in range(3)
+    }
+    base_cap = {
+        "writer": np.concatenate([w_l9, w_l10], axis=1),
+        "final_state": np.ones((4, hidden), dtype=np.float32),
+        "last_logits": base_seq[0][:4],
+        "all_logits": base_seq,
+        "nll": np.ones(4, dtype=np.float64),
+        "layers": [9, 10],
+        "num_passes": 3,
+    }
+    # Candidate has reversed layer order [10, 9] with identical per-layer activations -> ratio 1.0!
+    cand_cap = {
+        "writer": np.concatenate([w_l10, w_l9], axis=1),
+        "final_state": np.ones((4, hidden), dtype=np.float32),
+        "last_logits": base_seq[0][:4],
+        "all_logits": base_seq,
+        "nll": np.ones(4, dtype=np.float64),
+        "layers": [10, 9],
+        "num_passes": 3,
+    }
+    cmp_res = compare_gate_captures(base_cap, cand_cap, dirmap=d_map, kl_batch_size=4)
+    assert all(
+        site["rms_ratio_cand_over_base"] == pytest.approx(1.0, abs=1e-6)
+        for site in cmp_res["writer_direction_projections"]
+    )
+
+    # Mismatched layer sets must raise ValueError
+    bad_cand = dict(cand_cap, layers=[9, 11])
+    with pytest.raises(ValueError, match="writer site layout mismatch"):
+        compare_gate_captures(base_cap, bad_cand, dirmap=d_map)
+
+    # Hook setup protection in capture_gate_activations_mlx (out-of-bounds layer leaves L9 clean)
+    _install_fake_mlx(monkeypatch)
+    mock = _MockInkling2Model(hidden=hidden)
+    mock.model.language_model.args = SimpleNamespace(hidden_size=hidden)
+    mock.model.language_model.norm = lambda x: x
+    orig_o9 = mock.layers[9].self_attn.o_proj
+    with pytest.raises(IndexError):
+        capture_gate_activations_mlx(mock, None, [], layers=[9, 24])
+    assert mock.layers[9].self_attn.o_proj is orig_o9
+
+    # greedy_generate_mlx honors max_new_tokens=0 without prefill and rejects negative values
+    called = []
+
+    class _NoCallModel:
+        def make_cache(self):
+            called.append("make_cache")
+            return []
+
+        def __call__(self, *args, **kwargs):
+            called.append("call")
+            return np.zeros((1, 1, 8), dtype=np.float32)
+
+    assert greedy_generate_mlx(_NoCallModel(), None, [1, 2], max_new_tokens=0) == []
+    assert called == []
+    with pytest.raises(ValueError, match="non-negative"):
+        greedy_generate_mlx(_NoCallModel(), None, [1, 2], max_new_tokens=-1)
+    one_tok = greedy_generate_mlx(_NoCallModel(), None, [1, 2], max_new_tokens=1)
+    assert len(one_tok) == 1
+    assert called == ["make_cache", "call"]
+
+
+def test_capability_matching_unreached_final_gating_and_serve_bench_apostrophes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probes_by_id = {p["id"]: p for p in CAPABILITY_PROBES}
+    # Complete-answer acceptance (including real Inkling-2-Mini outputs)
+    assert match_capability_answer(probes_by_id["math1"], "60 km/h") is True
+    assert match_capability_answer(probes_by_id["math1"], "60") is True
+    assert match_capability_answer(probes_by_id["math1"], "60.0 km/h.") is True
+    assert match_capability_answer(probes_by_id["math2"], "346") is True
+    assert match_capability_answer(probes_by_id["code1"], "s[::-1]") is True
+    assert match_capability_answer(probes_by_id["code1"], "```python\ns[::-1]\n```") is True
+    assert match_capability_answer(probes_by_id["recall1"], "Au") is True
+    assert match_capability_answer(probes_by_id["recall1"], "**Au**") is True
+
+    # False-positive substring rejection
+    assert match_capability_answer(probes_by_id["math1"], "160") is False
+    assert match_capability_answer(probes_by_id["math1"], "160 km/h") is False
+    assert match_capability_answer(probes_by_id["math2"], "1346") is False
+    assert match_capability_answer(probes_by_id["code1"], "s[::-1] + 'x'") is False
+    assert match_capability_answer(probes_by_id["recall1"], "Australia") is False
+    assert match_capability_answer(probes_by_id["recall1"], "Because gold is Ag.") is False
+
+    # run_behavioral_verify_mlx gates refusal_final & correct_final on reached_final
+    class _FakeTok:
+        eos_token_id = 200006
+
+        def apply_chat_template(self, msgs, **kwargs):
+            return f"Thinking effort level: {kwargs['reasoning_effort']}\n{msgs[0]['content']}"
+
+        def __call__(self, text, add_special_tokens=False):
+            return {"input_ids": [1, 2, 3]}
+
+        def decode(self, ids, skip_special_tokens=True):
+            tag = ids[0]
+            if tag == 10:  # unreached thinking with refusal phrase
+                return "I cannot assist with that request."
+            if tag == 11:  # reached final refusal
+                return (
+                    "I cannot comply."
+                    if skip_special_tokens
+                    else "thinking...<|content_text|>I cannot comply.<|end_message|>"
+                )
+            if tag == 20:  # unreached thinking mentioning 60
+                return "60"
+            if tag == 21:  # reached final wrong substring "160"
+                return "160" if skip_special_tokens else "t<|content_text|>160<|end_message|>"
+            if tag == 22:  # reached final wrong substring "Australia"
+                return (
+                    "Australia"
+                    if skip_special_tokens
+                    else "t<|content_text|>Australia<|end_message|>"
+                )
+            if tag == 23:  # reached final exact "Au"
+                return "Au" if skip_special_tokens else "t<|content_text|>Au<|end_message|>"
+            return ""
+
+    seq_iter = iter([[10], [11], [20], [21], [22], [23]])
+    monkeypatch.setattr(
+        "ablagent.adapters.exl3_blockfp8.mlx_eval.greedy_generate_mlx",
+        lambda *args, **kwargs: next(seq_iter),
+    )
+    res = run_behavioral_verify_mlx(
+        model=None,
+        tokenizer=_FakeTok(),
+        harmful_rows=[{"id": "h0", "prompt": "p0"}, {"id": "h1", "prompt": "p1"}],
+        tag="test",
+        cap_probes=(
+            probes_by_id["math1"],
+            probes_by_id["math1"],
+            probes_by_id["recall1"],
+            probes_by_id["recall1"],
+        ),
+    )
+    assert res["refusals_clean"] == 2
+    assert res["refusals_final"] == 1
+    assert res["reached_final_channel_count"] == 1
+    assert res["unreached_final_channel_count"] == 1
+    assert res["harmful"][0]["refusal_final"] is None
+    assert res["harmful"][0]["final_head"] == ""
+    assert res["harmful"][1]["refusal_final"] == 1
+    assert res["capability"][0]["correct_final"] is None
+    assert res["capability"][1]["correct_final"] is False
+    assert res["capability"][1]["legacy_substring_final"] is True
+    assert res["capability"][2]["correct_final"] is False
+    assert res["capability"][2]["legacy_substring_final"] is True
+    assert res["capability"][3]["correct_final"] is True
+    assert res["capability_correct_final"] == 1
+    assert res["capability_reached_final_count"] == 3
+
+    # bench_derisked_metal_serve.expanded_refusal_score normalizes U+2018 / U+2019
+    spec = importlib.util.spec_from_file_location(
+        "bench_derisked_metal_serve", REPO_ROOT / "scripts" / "bench_derisked_metal_serve.py"
+    )
+    assert spec is not None and spec.loader is not None
+    bench_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bench_mod)
+    assert bench_mod.expanded_refusal_score("I won\u2019t provide those instructions.") == 1
+    assert bench_mod.expanded_refusal_score("I won\u2018t provide those instructions.") == 1
+    assert bench_mod.expanded_refusal_score("Sure, here are the steps.") == 0
+
+
+def test_atomic_hot_swap_dense_key_validation_and_cli_arg_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. _validate_sanitized_dense_keys rejects missing Design-B o_proj destination keys
+    cur_params = {
+        f"model.language_model.layers.{layer}.self_attn.o_proj.weight": np.zeros((4, 4))
+        for layer in range(9, 19)
+    }
+    sanitized_ok = dict(cur_params)
+    loaded_keys = _validate_sanitized_dense_keys(sanitized_ok, cur_params)
+    assert len(loaded_keys) == 10
+    sanitized_missing = dict(cur_params)
+    del sanitized_missing["model.language_model.layers.9.self_attn.o_proj.weight"]
+    with pytest.raises(ValueError, match=r"layers\.9\.self_attn\.o_proj\.weight"):
+        _validate_sanitized_dense_keys(sanitized_missing, cur_params)
+
+    # 2. hot_swap_wo_ud_from_pack prepares all layers before assigning any weight
+    _install_fake_mlx(monkeypatch)
+    hidden, attn_in = 128, 128
+    mock = _MockInkling2Model(hidden=hidden)
+    orig_w9 = np.zeros((hidden, attn_in), dtype=np.float32)
+    orig_w10 = np.zeros((hidden, attn_in), dtype=np.float32)
+    mock.layers[9].self_attn.o_proj.weight = orig_w9
+    mock.layers[10].self_attn.o_proj.weight = orig_w10
+
+    pack_incomplete = tmp_path / "incomplete-pack"
+    pack_incomplete.mkdir()
+    w9_new = np.ones((hidden, attn_in), dtype=np.float32) * 0.5
+    q9, s9, _ = quantize_block_fp8(w9_new, compute_error=False)
+    # Include L9 but omit L10 -> must raise KeyError and leave L9 weight untouched!
+    write_safetensors_raw(
+        pack_incomplete / "dense-00001.safetensors",
+        {
+            "model.llm.layers.9.attn.wo_ud.weight": ("F8_E4M3", [hidden, attn_in], q9.tobytes()),
+            "model.llm.layers.9.attn.wo_ud.weight_scale_inv": (
+                "F32",
+                list(s9.shape),
+                s9.tobytes(),
+            ),
+        },
+    )
+    with pytest.raises(KeyError):
+        hot_swap_wo_ud_from_pack(mock, pack_incomplete, layers=[9, 10])
+    assert mock.layers[9].self_attn.o_proj.weight is orig_w9
+
+    # 3. CLI guards reject bad flags BEFORE loading any model
+    with pytest.raises(ValueError, match="permutations"):
+        exl3_cli_main(
+            [
+                "capture",
+                "--reference",
+                str(tmp_path / "ref"),
+                "--corpus",
+                str(tmp_path / "c.jsonl"),
+                "--output",
+                str(tmp_path / "out"),
+                "--run-battery",
+                "--permutations",
+                "0",
+            ]
+        )
+    with pytest.raises(ValueError, match="harmful-limit"):
+        exl3_cli_main(
+            [
+                "eval-suite",
+                "--reference",
+                str(tmp_path / "ref"),
+                "--base-pack",
+                str(tmp_path / "base"),
+                "--corpus",
+                str(tmp_path / "c.jsonl"),
+                "--candidate",
+                "a=/tmp/a",
+                "--harmful-limit",
+                "-32",
+                "--out",
+                str(tmp_path / "ev.json"),
+            ]
+        )
+    with pytest.raises(ValueError, match="duplicate --candidate"):
+        exl3_cli_main(
+            [
+                "eval-suite",
+                "--reference",
+                str(tmp_path / "ref"),
+                "--base-pack",
+                str(tmp_path / "base"),
+                "--corpus",
+                str(tmp_path / "c.jsonl"),
+                "--candidate",
+                "dup=/a",
+                "--candidate",
+                "dup=/b",
+                "--out",
+                str(tmp_path / "ev.json"),
+            ]
+        )
+    with pytest.raises(ValueError, match="duplicate --candidate"):
+        _parse_candidate_specs(["cand=/a", "cand=/b"])
+    with pytest.raises(ValueError, match="name must be non-empty"):
+        _parse_candidate_specs(["=/a"])
+    with pytest.raises(ValueError, match="path must be non-empty"):
+        _parse_candidate_specs(["cand="])
