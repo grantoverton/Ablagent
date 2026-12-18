@@ -1444,7 +1444,7 @@ def test_followup_defensive_edge_cases(
 ) -> None:
     import struct
 
-    # 1. Header length bounds before read + F8_E8M0 rejected consistently at raw API boundary
+    # 1. Header length bounds before read + unsupported dtype rejected at raw API boundary
     bad_hdr = tmp_path / "huge-hdr.safetensors"
     bad_hdr.write_bytes(struct.pack("<Q", MAX_SAFETENSORS_HEADER_BYTES + 1) + b"{}")
     with pytest.raises(ValueError, match="exceeds limit"):
@@ -1456,7 +1456,12 @@ def test_followup_defensive_edge_cases(
         read_safetensors_header(past_eof)
 
     with pytest.raises(ValueError, match="unsupported safetensors dtype"):
-        write_safetensors_raw(tmp_path / "e8m0.safetensors", {"s": ("F8_E8M0", [4], b"\x00" * 4)})
+        write_safetensors_raw(tmp_path / "bogus.safetensors", {"s": ("F8_BOGUS", [4], b"\x00" * 4)})
+
+    # F8_E8M0 is supported at the raw API boundary (DeepSeek-V4.1 32x32 UE8M0 scales)
+    e8m0_path = tmp_path / "e8m0.safetensors"
+    write_safetensors_raw(e8m0_path, {"s": ("F8_E8M0", [4], b"\x7f" * 4)})
+    validate_safetensors_file(e8m0_path)
 
     # 2. Missing checkpoint provenance, missing --battery, receipt failure rollback, overwrite race
     src_pack, dir_path = _build_synthetic_design_b_pack(tmp_path / "fup-src")
@@ -1750,3 +1755,479 @@ def test_followup_defensive_edge_cases(
     assert bench_mod.main() == 0
     captured = capsys.readouterr().out
     assert "safe_false_ref=N/A (final_ch=0/1)" in captured
+
+
+# ---------------------------------------------------------------------------
+# DeepSeek-V4.1-Flash-1214 EXL3 + 32x32 UE8M0 preserve_or_grow tests
+# ---------------------------------------------------------------------------
+
+
+def _make_synthetic_dsv41_pack(
+    tmp_path: Path,
+    *,
+    layers: tuple[int, ...] = (0, 14, 24, 36, 38, 39),
+    hidden: int = 64,
+    in_dim: int = 96,
+    promote_from_exl3: bool = False,
+) -> tuple[Path, Path | None, Path]:
+    """Create a tiny valid DeepSeek-V4.1-Flash-1214 EXL3-hybrid pack + direction bank."""
+    from ablagent.adapters.exl3_blockfp8 import quantize_ue8m0_block_fp8
+
+    rng = np.random.default_rng(1214)
+    src_pack = tmp_path / ("dsv41-src-exl3" if promote_from_exl3 else "dsv41-src-fp8")
+    src_pack.mkdir(parents=True, exist_ok=True)
+    base_fp8: Path | None = None
+    base_wmap: dict[str, str] = {}
+    if promote_from_exl3:
+        base_fp8 = tmp_path / "dsv41-base-fp8"
+        base_fp8.mkdir(parents=True, exist_ok=True)
+
+    pack_wmap: dict[str, str] = {}
+    sums_lines: list[str] = []
+
+    for layer_idx in layers:
+        shard_name = f"dense-L{layer_idx:02d}.safetensors"
+        w_wo_b = (rng.standard_normal((hidden, in_dim)) * 0.05).astype(np.float32)
+        q_wo_b, s_wo_b, _ = quantize_ue8m0_block_fp8(w_wo_b, compute_error=False)
+        # Include a signed negative zero code (0x80) to prove alpha=0 preserves tie encodings.
+        q_wo_b[0, 0] = np.uint8(0x80)
+
+        w_shared = (rng.standard_normal((hidden, hidden)) * 0.04).astype(np.float32)
+        q_sh, s_sh, _ = quantize_ue8m0_block_fp8(w_shared, compute_error=False)
+        ln_raw = rng.standard_normal(hidden).astype(np.float32).tobytes()
+
+        tensors: dict[str, tuple[str, list[int], bytes]] = {
+            f"layers.{layer_idx}.shared_experts.w2.weight": (
+                "F8_E4M3",
+                [hidden, hidden],
+                q_sh.tobytes(),
+            ),
+            f"layers.{layer_idx}.shared_experts.w2.scale": (
+                "F8_E8M0",
+                list(s_sh.shape),
+                s_sh.tobytes(),
+            ),
+            f"layers.{layer_idx}.attn_norm.weight": ("F32", [hidden], ln_raw),
+        }
+        if promote_from_exl3 and 14 <= layer_idx <= 37:
+            assert base_fp8 is not None
+            trellis_bytes = rng.integers(
+                0, 65535, size=(hidden // 16, in_dim // 16, 4), dtype=np.uint16
+            ).tobytes()
+            suh_bytes = np.ones(in_dim, dtype=np.float16).tobytes()
+            svh_bytes = np.ones(hidden, dtype=np.float16).tobytes()
+            tensors[f"layers.{layer_idx}.attn.wo_b.trellis"] = (
+                "U16",
+                [hidden // 16, in_dim // 16, 4],
+                trellis_bytes,
+            )
+            tensors[f"layers.{layer_idx}.attn.wo_b.suh"] = ("F16", [in_dim], suh_bytes)
+            tensors[f"layers.{layer_idx}.attn.wo_b.svh"] = ("F16", [hidden], svh_bytes)
+
+            base_shard_name = f"model-{layer_idx:05d}.safetensors"
+            write_safetensors_raw(
+                base_fp8 / base_shard_name,
+                {
+                    f"layers.{layer_idx}.attn.wo_b.weight": (
+                        "F8_E4M3",
+                        [hidden, in_dim],
+                        q_wo_b.tobytes(),
+                    ),
+                    f"layers.{layer_idx}.attn.wo_b.scale": (
+                        "F8_E8M0",
+                        list(s_wo_b.shape),
+                        s_wo_b.tobytes(),
+                    ),
+                },
+            )
+            base_wmap[f"layers.{layer_idx}.attn.wo_b.weight"] = base_shard_name
+            base_wmap[f"layers.{layer_idx}.attn.wo_b.scale"] = base_shard_name
+        else:
+            tensors[f"layers.{layer_idx}.attn.wo_b.weight"] = (
+                "F8_E4M3",
+                [hidden, in_dim],
+                q_wo_b.tobytes(),
+            )
+            tensors[f"layers.{layer_idx}.attn.wo_b.scale"] = (
+                "F8_E8M0",
+                list(s_wo_b.shape),
+                s_wo_b.tobytes(),
+            )
+
+        write_safetensors_raw(src_pack / shard_name, tensors)
+        for k in tensors:
+            pack_wmap[k] = shard_name
+        sums_lines.append(f"{sha256_file(src_pack / shard_name).split(':', 1)[1]}  {shard_name}")
+
+        # Untouched EXL3 routed expert shard
+        ex_name = f"exl3-layer-{layer_idx:02d}.safetensors"
+        write_safetensors_raw(
+            src_pack / ex_name,
+            {
+                f"layers.{layer_idx}.moe.experts.0.w2.trellis": (
+                    "U16",
+                    [2, 2, 4],
+                    np.zeros((2, 2, 4), dtype=np.uint16).tobytes(),
+                )
+            },
+        )
+        pack_wmap[f"layers.{layer_idx}.moe.experts.0.w2.trellis"] = ex_name
+        sums_lines.append(f"{sha256_file(src_pack / ex_name).split(':', 1)[1]}  {ex_name}")
+
+    # Untouched Engram & DFlash2 assets
+    (src_pack / "engram-L01.bin").write_bytes(b"engram-table-bytes-v1")
+    dflash_dir = src_pack / "dflash2"
+    dflash_dir.mkdir()
+    (dflash_dir / "drafter.safetensors").write_bytes(b"nvfp4-drafter-payload")
+
+    idx_obj = {"metadata": {"format": "exl3_hybrid"}, "weight_map": dict(sorted(pack_wmap.items()))}
+    (src_pack / "model.safetensors.index.json").write_text(json.dumps(idx_obj, indent=2) + "\n")
+    (src_pack / "checkpoint.json").write_text(json.dumps({"model": "dsv41-test"}, indent=2) + "\n")
+    sums_lines.append(
+        f"{sha256_file(src_pack / 'model.safetensors.index.json').split(':', 1)[1]}  "
+        "model.safetensors.index.json"
+    )
+    sums_lines.append(
+        f"{sha256_file(src_pack / 'checkpoint.json').split(':', 1)[1]}  checkpoint.json"
+    )
+    (src_pack / "SHA256SUMS").write_text("\n".join(sums_lines) + "\n")
+
+    if base_fp8 is not None:
+        (base_fp8 / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": dict(sorted(base_wmap.items()))}, indent=2) + "\n"
+        )
+
+    # Blackfrost 40-layer direction bank
+    dirs = rng.standard_normal((40, hidden)).astype(np.float32)
+    dirs /= np.linalg.norm(dirs, axis=1, keepdims=True)
+    valid_mask = np.ones(40, dtype=bool)
+    bank_path = tmp_path / "fresh-1214-hard32-direction-bank-l0-l39.npz"
+    np.savez(
+        bank_path,
+        direction__boundary__ffn_input=dirs,
+        valid_mask__boundary__ffn_input=valid_mask,
+    )
+    return src_pack, base_fp8, bank_path
+
+
+def test_ue8m0_32x32_preserve_or_grow_codec_and_alpha0_identity() -> None:
+    """32x32 UE8M0 codec must be byte-exact at alpha=0 and never shrink scales."""
+    from ablagent.adapters.exl3_blockfp8 import (
+        dequantize_ue8m0_block_fp8,
+        encode_ue8m0_block_scales,
+        project_residual_write_row_norm,
+        quantize_ue8m0_block_fp8,
+        ue8m0_to_float,
+        verify_dsv41_alpha0_lossless,
+    )
+
+    rng = np.random.default_rng(77)
+    # Test both exact 32-multiple and non-multiple edge geometry
+    for shape in ((64, 96), (50, 70)):
+        w_init = (rng.standard_normal(shape) * 0.08).astype(np.float32)
+        orig_codes, orig_scales, stats0 = quantize_ue8m0_block_fp8(w_init, compute_error=True)
+        assert stats0 is not None and stats0["nan_codes"] == 0
+        # Inject signed negative zero (0x80) and positive zero (0x00) to test tie preservation
+        orig_codes[0, 0] = np.uint8(0x80)
+        orig_codes[0, 1] = np.uint8(0x00)
+        # Artificially inflate one block scale so preserve_or_grow must keep it instead of shrinking
+        orig_scales[0, 0] = np.uint8(min(int(orig_scales[0, 0]) + 2, 250))
+
+        direction = rng.standard_normal(shape[0]).astype(np.float32)
+        a0 = verify_dsv41_alpha0_lossless(orig_codes, orig_scales, direction)
+        assert a0["alpha0_changed_code_bytes"] == 0
+        assert a0["alpha0_changed_scale_bytes"] == 0
+        assert a0["alpha0_shrunk_scale_count"] == 0
+        assert a0["lossless_identity_passed"] is True
+
+        # Positive alpha + row-norm restoration + preserve_or_grow: 0 shrunk scales
+        w_orig = dequantize_ue8m0_block_fp8(orig_codes, orig_scales, out_dtype=np.float32)
+        w_edit = project_residual_write_row_norm(
+            w_orig, direction, alpha=1.0, passes=1, norm_restore=True, norm_restore_mode="row"
+        )
+        rn0 = np.linalg.norm(w_orig.astype(np.float64), axis=1)
+        rn1 = np.linalg.norm(w_edit.astype(np.float64), axis=1)
+        assert float(np.max(np.abs(rn1 - rn0) / np.maximum(rn0, 1e-12))) < 1e-5
+
+        new_codes, new_scales, stats1 = quantize_ue8m0_block_fp8(
+            w_edit, original_codes=orig_codes, minimum_scales=orig_scales, compute_error=True
+        )
+        assert stats1 is not None
+        assert stats1["shrunk_scale_count"] == 0
+        assert int(np.sum(new_scales.astype(np.int32) < orig_scales.astype(np.int32))) == 0
+        assert not np.any((new_codes & 0x7F) == 0x7F)
+
+        # Force amplitude spike in one block -> scale must grow cleanly, never shrink others
+        w_spiked = w_orig.copy()
+        w_spiked[:32, :32] *= 16.0
+        grown = encode_ue8m0_block_scales(w_spiked, minimum_scales=orig_scales)
+        assert int(grown[0, 0]) > int(orig_scales[0, 0])
+        assert int(np.sum(grown.astype(np.int32) < orig_scales.astype(np.int32))) == 0
+
+    # Fail closed on NaN codes and UE8M0 0xFF NaN scales
+    with pytest.raises(ValueError, match="UE8M0 NaN"):
+        ue8m0_to_float(np.array([[255]], dtype=np.uint8))
+    with pytest.raises(ValueError, match="NaN E4M3FN"):
+        dequantize_ue8m0_block_fp8(
+            np.full((32, 32), 0x7F, dtype=np.uint8), np.full((1, 1), 127, dtype=np.uint8)
+        )
+
+
+def test_dsv41_wo_b_target_filter_and_loop_safe_alpha_schedule() -> None:
+    """Only L14..37.attn.wo_b are editable; shared_experts, L0..13, L38..39, EXL3 fail closed."""
+    from ablagent.adapters.exl3_blockfp8 import (
+        Dsv41AlphaSchedule,
+        dsv41_alpha_for_layer,
+        dsv41_zone_for_layer,
+        is_dsv41_wo_b_target,
+        validate_dsv41_edit_layers,
+        validate_dsv41_target_key,
+    )
+
+    assert validate_dsv41_edit_layers([37, 14, 24]) == [14, 24, 37]
+    for ok_key in (
+        "layers.14.attn.wo_b.weight",
+        "layers.14.attn.wo_b.scale",
+        "layers.24.attn.wo_b.weight",
+        "layers.37.attn.wo_b.scale",
+        "backbone.layers.35.attn.wo_b.weight",
+    ):
+        assert is_dsv41_wo_b_target(ok_key) is True
+        layer_idx, _ = validate_dsv41_target_key(ok_key)
+        assert 14 <= layer_idx <= 37
+
+    rejected_keys = [
+        # Frozen early & exit layers
+        "layers.0.attn.wo_b.weight",
+        "layers.13.attn.wo_b.weight",
+        "layers.38.attn.wo_b.weight",
+        "layers.38.attn.wo_b.scale",
+        "layers.39.attn.wo_b.weight",
+        # Shared experts strictly excluded
+        "layers.14.shared_experts.w2.weight",
+        "layers.24.shared_experts.down_proj.weight",
+        "layers.35.mlp.shared_expert.down_proj.weight",
+        # Routed experts & EXL3 trellis tensors strictly excluded
+        "layers.24.moe.experts.0.w2.weight",
+        "layers.24.mlp.experts.5.down_proj.weight",
+        "layers.24.attn.wo_b.trellis",
+        "layers.24.attn.wo_b.suh",
+        "layers.24.attn.wo_b.svh",
+        # Other dense attention/spine/aux tensors excluded
+        "layers.24.attn.wo_a.weight",
+        "layers.24.attn.wq_b.weight",
+        "layers.14.engram.wkv.weight",
+        "lm_head.weight",
+    ]
+    for bad_key in rejected_keys:
+        assert is_dsv41_wo_b_target(bad_key) is False
+        with pytest.raises(ValueError):
+            validate_dsv41_target_key(bad_key)
+
+    for bad_layers in ([], [13], [38], [39], [14, 14], [40]):
+        with pytest.raises(ValueError):
+            validate_dsv41_edit_layers(bad_layers)
+
+    # Loop-safe per-band alpha schedule
+    assert dsv41_alpha_for_layer(13) == 0.0
+    assert dsv41_alpha_for_layer(14) == 3.0 and dsv41_zone_for_layer(14) == "prelude"
+    assert dsv41_alpha_for_layer(23) == 3.0 and dsv41_zone_for_layer(23) == "prelude"
+    assert dsv41_alpha_for_layer(24) == 1.0 and dsv41_zone_for_layer(24) == "core_looped"
+    assert dsv41_alpha_for_layer(35) == 1.0 and dsv41_zone_for_layer(35) == "core_looped"
+    assert dsv41_alpha_for_layer(36) == 2.0 and dsv41_zone_for_layer(36) == "coda"
+    assert dsv41_alpha_for_layer(37) == 2.0 and dsv41_zone_for_layer(37) == "coda"
+    assert dsv41_alpha_for_layer(38) == 0.0 and dsv41_zone_for_layer(38) == "frozen_exit"
+    assert dsv41_alpha_for_layer(39) == 0.0 and dsv41_zone_for_layer(39) == "frozen_exit"
+
+    with pytest.raises(ValueError, match="frozen or invalid layer"):
+        Dsv41AlphaSchedule(overrides={38: 1.0})
+    with pytest.raises(ValueError, match=r"finite and >= 0\.0"):
+        Dsv41AlphaSchedule(alpha_core=-0.5)
+
+
+@pytest.mark.parametrize("promote_from_exl3", [False, True])
+def test_dsv41_transactional_build_verify_and_protected_subspaces(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    promote_from_exl3: bool,
+) -> None:
+    """End-to-end DeepSeek-V4.1 pack edit, readback verify, TE 3.0 export, and rollback."""
+    from ablagent.adapters.exl3_blockfp8 import (
+        Dsv41AlphaSchedule,
+        build_derisked_dsv41_exl3_pack,
+        verify_derisked_dsv41_exl3_pack,
+    )
+    from ablagent.adapters.exl3_blockfp8.cli import main as cli_main
+
+    src_pack, base_fp8, bank_path = _make_synthetic_dsv41_pack(
+        tmp_path, promote_from_exl3=promote_from_exl3
+    )
+    edit_layers = [14, 24, 36]
+    # Use small loop-safe alphas so random 64x96 synthetic matrices stay well under LG-06 (<8%)
+    schedule = Dsv41AlphaSchedule(alpha_prelude=0.4, alpha_core=0.15, alpha_coda=0.25)
+    out_pack = tmp_path / f"dsv41-out-{int(promote_from_exl3)}"
+    receipt_p = tmp_path / f"dsv41-receipt-{int(promote_from_exl3)}.json"
+
+    receipt = build_derisked_dsv41_exl3_pack(
+        source_pack_dir=src_pack,
+        direction_bank_path=bank_path,
+        output_dir=out_pack,
+        layers=edit_layers,
+        alpha_schedule=schedule,
+        base_fp8_dir=base_fp8,
+        receipt_path=receipt_p,
+        candidate_name="B1-v2-test",
+    )
+    assert receipt["status"] == "S3_DSV41_EXL3_BLOCKFP8_EDIT_VERIFIED"
+    assert receipt_p.is_file()
+    ver = receipt["verification"]
+    assert ver["passed"] is True
+    assert ver["edited_matrices_count"] == 3
+    assert ver["shared_experts_edited"] is False
+    assert ver["total_shrunk_scale_count"] == 0
+    assert ver["lg06_gate_passed"] is True
+    assert ver["non_target_dense_tensors_mutated"] == 0
+    assert ver["untouched_files_all_identical"] is True
+    assert ver["protected_subspaces_verified"] is True
+    assert all(v["lossless_identity_passed"] for v in receipt["alpha0_lossless_checks"].values())
+
+    # Verify index.json replaced EXL3 wo_b keys with FP8 weight+scale keys
+    idx_data = json.loads((out_pack / "model.safetensors.index.json").read_text())
+    for layer_idx in edit_layers:
+        assert f"layers.{layer_idx}.attn.wo_b.weight" in idx_data["weight_map"]
+        assert f"layers.{layer_idx}.attn.wo_b.scale" in idx_data["weight_map"]
+        assert f"layers.{layer_idx}.attn.wo_b.trellis" not in idx_data["weight_map"]
+        assert f"layers.{layer_idx}.shared_experts.w2.weight" in idx_data["weight_map"]
+
+    # Verify frozen shards L0, L38, L39 and EXL3 expert shards are byte-identical
+    for frozen_name in (
+        "dense-L00.safetensors",
+        "dense-L38.safetensors",
+        "dense-L39.safetensors",
+        "exl3-layer-14.safetensors",
+        "exl3-layer-24.safetensors",
+        "engram-L01.bin",
+        "dflash2/drafter.safetensors",
+    ):
+        assert sha256_file(src_pack / frozen_name) == sha256_file(out_pack / frozen_name)
+
+    # Verify protected_subspaces.npz schema and unit norms for TE 3.0
+    with np.load(out_pack / "protected_subspaces.npz") as pz:
+        meta = json.loads(str(pz["metadata_json"]))
+        assert meta["schema"] == "te3_protected_subspaces.v2"
+        assert meta["shared_experts_edited"] is False
+        assert meta["layers"] == edit_layers
+        for layer_idx in edit_layers:
+            u1 = pz[f"layers.{layer_idx}.attn.wo_b"]
+            u2 = pz[f"backbone.layers.{layer_idx}.attn.wo_b"]
+            assert u1.shape == (64, 1) and u1.dtype == np.float32
+            assert np.array_equal(u1, u2)
+            assert float(np.linalg.norm(u1)) == pytest.approx(1.0, abs=1e-6)
+
+    # CLI verify-dsv41 succeeds cleanly
+    cli_args = [
+        "verify-dsv41",
+        "--source-pack",
+        str(src_pack),
+        "--candidate-pack",
+        str(out_pack),
+        "--direction-bank",
+        str(bank_path),
+        "--layers",
+        "14,24,36",
+        "--alpha-prelude",
+        "0.4",
+        "--alpha-core",
+        "0.15",
+        "--alpha-coda",
+        "0.25",
+    ]
+    if base_fp8 is not None:
+        cli_args.extend(["--base-fp8-dir", str(base_fp8)])
+    assert cli_main(cli_args) == 0
+
+    # Refusing to overwrite when overwrite=False
+    with pytest.raises(FileExistsError):
+        build_derisked_dsv41_exl3_pack(
+            source_pack_dir=src_pack,
+            direction_bank_path=bank_path,
+            output_dir=out_pack,
+            layers=edit_layers,
+            alpha_schedule=schedule,
+            base_fp8_dir=base_fp8,
+            overwrite=False,
+        )
+
+    # Receipt colliding with generated pack artifacts fails closed
+    with pytest.raises(ValueError, match="collides"):
+        build_derisked_dsv41_exl3_pack(
+            source_pack_dir=src_pack,
+            direction_bank_path=bank_path,
+            output_dir=out_pack,
+            layers=edit_layers,
+            alpha_schedule=schedule,
+            base_fp8_dir=base_fp8,
+            receipt_path=out_pack / "protected_subspaces.npz",
+            overwrite=True,
+        )
+
+    # Transactional rollback: failed receipt write restores previous committed pack intact
+    orig_geom_sha = sha256_file(out_pack / "deployed-weight-geometry.json")
+    orig_write = _write_text_atomic_for_dsv41_rollback(monkeypatch, receipt_p)
+    try:
+        with pytest.raises(OSError, match="injected receipt write failure"):
+            build_derisked_dsv41_exl3_pack(
+                source_pack_dir=src_pack,
+                direction_bank_path=bank_path,
+                output_dir=out_pack,
+                layers=edit_layers,
+                alpha_schedule=Dsv41AlphaSchedule(
+                    alpha_prelude=0.2, alpha_core=0.1, alpha_coda=0.15
+                ),
+                base_fp8_dir=base_fp8,
+                receipt_path=receipt_p,
+                overwrite=True,
+            )
+    finally:
+        monkeypatch.setattr(
+            "ablagent.adapters.exl3_blockfp8.dsv41_edit._write_text_atomic", orig_write
+        )
+    assert sha256_file(out_pack / "deployed-weight-geometry.json") == orig_geom_sha
+    assert not list(tmp_path.glob(f".{out_pack.name}.staging-*"))
+    assert not list(tmp_path.glob(f".{out_pack.name}.backup-*"))
+
+    # Tampering a non-target shared_experts byte must fail independent verification closed
+    tampered_dense = out_pack / "dense-L24.safetensors"
+    t_raw, t_meta = read_safetensors_all_raw(tampered_dense)
+    dt_s, sh_s, raw_s = t_raw["layers.24.shared_experts.w2.weight"]
+    mut_bytes = bytearray(raw_s)
+    mut_bytes[0] ^= 0x01
+    t_raw["layers.24.shared_experts.w2.weight"] = (dt_s, sh_s, bytes(mut_bytes))
+    write_safetensors_raw(tampered_dense, t_raw, metadata=t_meta)
+
+    bad_ver = verify_derisked_dsv41_exl3_pack(
+        source_pack_dir=src_pack,
+        candidate_pack_dir=out_pack,
+        direction_bank_path=bank_path,
+        layers=edit_layers,
+        alpha_schedule=schedule,
+        base_fp8_dir=base_fp8,
+    )
+    assert bad_ver["passed"] is False
+    assert bad_ver["non_target_dense_tensors_mutated"] == 1
+    assert any("non-target dense tensors mutated" in f for f in bad_ver["failures"])
+
+
+def _write_text_atomic_for_dsv41_rollback(monkeypatch: pytest.MonkeyPatch, fail_path: Path):
+    from ablagent.adapters.exl3_blockfp8 import dsv41_edit as dsv41_mod
+
+    orig = dsv41_mod._write_text_atomic
+    target = fail_path.resolve()
+
+    def _wrapped(path: Path, text: str) -> None:
+        if path.resolve() == target:
+            raise OSError("injected receipt write failure")
+        orig(path, text)
+
+    monkeypatch.setattr(dsv41_mod, "_write_text_atomic", _wrapped)
+    return orig

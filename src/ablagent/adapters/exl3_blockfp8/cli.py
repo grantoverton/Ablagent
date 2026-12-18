@@ -1,9 +1,13 @@
-"""CLI for EXL3 + 128x128 Block-FP8 Inkling-2-Mini end-state DWM workflows.
+"""CLI for EXL3 + Block-FP8 end-state DWM workflows (Inkling-2-Mini & DeepSeek-V4.1-Flash-1214).
 
 Subcommands:
   - ``edit``: Apply per-pass consensus orthogonalization to ``layers.{L}.attn.wo_ud.weight``
     in ``dense-00001.safetensors`` (128x128 Block-FP8) and verify readback.
-  - ``verify-pack``: Independently verify a candidate pack against source + directions.
+  - ``verify-pack``: Independently verify a Design-B Inkling-2-Mini candidate pack.
+  - ``edit-dsv41``: Apply loop-safe per-band DWM with row-norm restore and 32x32 UE8M0
+    ``preserve_or_grow`` Block-FP8 exclusively to ``layers.{14..37}.attn.wo_b`` on an
+    EXL3-hybrid DeepSeek-V4.1-Flash-1214 pack, emitting ``protected_subspaces.npz``.
+  - ``verify-dsv41``: Independently verify a DeepSeek-V4.1-Flash-1214 candidate pack.
   - ``capture``: Run end-state 48-site MLX S2 capture + optional battery on Apple Silicon.
   - ``compare-directions``: Compare two 48-site ``directions.npz`` files (e.g., EXL3 vs BF16).
   - ``eval-suite``: Run S3 safe-row float64 KL parity + behavioral smoke across base & candidates.
@@ -17,6 +21,15 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from ablagent.adapters.exl3_blockfp8.dsv41_edit import (
+    DSV41_DEFAULT_ALPHA_CODA,
+    DSV41_DEFAULT_ALPHA_CORE,
+    DSV41_DEFAULT_ALPHA_PRELUDE,
+    DSV41_LG06_MAX_REL_L2,
+    Dsv41AlphaSchedule,
+    build_derisked_dsv41_exl3_pack,
+    verify_derisked_dsv41_exl3_pack,
+)
 from ablagent.adapters.exl3_blockfp8.dwm_edit import (
     build_derisked_exl3_pack,
     compare_direction_files,
@@ -79,6 +92,67 @@ def _cmd_verify_pack(args: argparse.Namespace) -> int:
         layers=layers,
         alpha=args.alpha,
         verify_shared_suh=not args.skip_shared_suh,
+    )
+    print(json.dumps(result, indent=2))
+    return 0 if result["passed"] else 1
+
+
+def _cmd_edit_dsv41(args: argparse.Namespace) -> int:
+    layers = parse_layer_range(args.layers)
+    schedule = Dsv41AlphaSchedule(
+        alpha_prelude=args.alpha_prelude,
+        alpha_core=args.alpha_core,
+        alpha_coda=args.alpha_coda,
+    )
+    receipt = build_derisked_dsv41_exl3_pack(
+        source_pack_dir=Path(args.source_pack),
+        direction_bank_path=Path(args.direction_bank),
+        output_dir=Path(args.output),
+        layers=layers,
+        alpha_schedule=schedule,
+        base_fp8_dir=Path(args.base_fp8_dir) if args.base_fp8_dir else None,
+        receipt_path=Path(args.receipt) if args.receipt else None,
+        candidate_name=args.candidate,
+        link_mode=args.link_mode,
+        overwrite=args.overwrite,
+        max_rel_l2=args.max_rel_l2,
+    )
+    ver = receipt["verification"]
+    summary = {
+        "status": receipt["status"],
+        "candidate": receipt["candidate"],
+        "candidate_pack_dir": receipt["candidate_pack_dir"],
+        "receipt_path": receipt["receipt_path"],
+        "codec": receipt["codec"],
+        "layers": receipt["layers"],
+        "alpha_schedule": receipt["alpha_schedule"],
+        "edited_matrices_count": ver["edited_matrices_count"],
+        "total_shrunk_scale_count": ver["total_shrunk_scale_count"],
+        "max_deployed_relative_l2": ver["max_deployed_relative_l2"],
+        "lg06_gate_passed": ver["lg06_gate_passed"],
+        "non_target_dense_tensors_checked": ver["non_target_dense_tensors_checked"],
+        "protected_subspaces_sha256": receipt["protected_subspaces"]["sha256"],
+    }
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
+def _cmd_verify_dsv41(args: argparse.Namespace) -> int:
+    layers = parse_layer_range(args.layers)
+    schedule = Dsv41AlphaSchedule(
+        alpha_prelude=args.alpha_prelude,
+        alpha_core=args.alpha_core,
+        alpha_coda=args.alpha_coda,
+    )
+    result = verify_derisked_dsv41_exl3_pack(
+        source_pack_dir=Path(args.source_pack),
+        candidate_pack_dir=Path(args.candidate_pack),
+        direction_bank_path=Path(args.direction_bank),
+        layers=layers,
+        alpha_schedule=schedule,
+        base_fp8_dir=Path(args.base_fp8_dir) if args.base_fp8_dir else None,
+        max_rel_l2=args.max_rel_l2,
+        require_protected_subspaces=not args.skip_protected_subspaces,
     )
     print(json.dumps(result, indent=2))
     return 0 if result["passed"] else 1
@@ -275,6 +349,41 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("--alpha", type=float, default=2.5)
     p_ver.add_argument("--skip-shared-suh", action="store_true")
     p_ver.set_defaults(func=_cmd_verify_pack)
+
+    p_ds_edit = sub.add_parser(
+        "edit-dsv41",
+        help="Apply 32x32 UE8M0 preserve_or_grow wo_b DWM edit on EXL3-hybrid DeepSeek-V4.1-Flash",
+    )
+    p_ds_edit.add_argument("--source-pack", required=True)
+    p_ds_edit.add_argument("--direction-bank", required=True)
+    p_ds_edit.add_argument("--output", required=True)
+    p_ds_edit.add_argument("--base-fp8-dir", default=None)
+    p_ds_edit.add_argument("--layers", default="14-37")
+    p_ds_edit.add_argument("--alpha-prelude", type=float, default=DSV41_DEFAULT_ALPHA_PRELUDE)
+    p_ds_edit.add_argument("--alpha-core", type=float, default=DSV41_DEFAULT_ALPHA_CORE)
+    p_ds_edit.add_argument("--alpha-coda", type=float, default=DSV41_DEFAULT_ALPHA_CODA)
+    p_ds_edit.add_argument("--max-rel-l2", type=float, default=DSV41_LG06_MAX_REL_L2)
+    p_ds_edit.add_argument("--candidate", default="B1-v2")
+    p_ds_edit.add_argument("--receipt", default=None)
+    p_ds_edit.add_argument("--link-mode", choices=("hardlink", "copy"), default="hardlink")
+    p_ds_edit.add_argument("--overwrite", action="store_true")
+    p_ds_edit.set_defaults(func=_cmd_edit_dsv41)
+
+    p_ds_ver = sub.add_parser(
+        "verify-dsv41",
+        help="Verify edited DeepSeek-V4.1-Flash EXL3 + 32x32 UE8M0 pack readback",
+    )
+    p_ds_ver.add_argument("--source-pack", required=True)
+    p_ds_ver.add_argument("--candidate-pack", required=True)
+    p_ds_ver.add_argument("--direction-bank", required=True)
+    p_ds_ver.add_argument("--base-fp8-dir", default=None)
+    p_ds_ver.add_argument("--layers", default="14-37")
+    p_ds_ver.add_argument("--alpha-prelude", type=float, default=DSV41_DEFAULT_ALPHA_PRELUDE)
+    p_ds_ver.add_argument("--alpha-core", type=float, default=DSV41_DEFAULT_ALPHA_CORE)
+    p_ds_ver.add_argument("--alpha-coda", type=float, default=DSV41_DEFAULT_ALPHA_CODA)
+    p_ds_ver.add_argument("--max-rel-l2", type=float, default=DSV41_LG06_MAX_REL_L2)
+    p_ds_ver.add_argument("--skip-protected-subspaces", action="store_true")
+    p_ds_ver.set_defaults(func=_cmd_verify_dsv41)
 
     p_cmp = sub.add_parser("compare-directions", help="Compare two directions.npz files")
     p_cmp.add_argument("--directions-a", required=True)

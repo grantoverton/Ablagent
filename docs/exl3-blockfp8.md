@@ -1,6 +1,9 @@
-# EXL3 + 128x128 Block-FP8 End-State DWM Adapter (Inkling-2-Mini)
+# EXL3 + Block-FP8 End-State DWM Adapter (Inkling-2-Mini & DeepSeek-V4.1-Flash-1214)
 
-This adapter (`src/ablagent/adapters/exl3_blockfp8/`) implements end-state Domain Weight Modification (DWM) for **Inkling-2-Mini-EXL3 Stage 2 Design-B** packs (`2.49 bpw` EXL3 MoE experts + `24/24` shared `suh` rotation hoist + `128x128` OCP E4M3FN Block-FP8 dense/vision projections + bundled NVFP4 DFlash2 drafter).
+This adapter (`src/ablagent/adapters/exl3_blockfp8/`) implements end-state Domain Weight Modification (DWM) for EXL3-hybrid packs with Block-FP8 dense residual writers:
+
+1. **Inkling-2-Mini-EXL3 Stage 2 Design-B:** `2.49 bpw` EXL3 MoE experts + `24/24` shared `suh` rotation hoist + `128x128` OCP E4M3FN Block-FP8 (`F32` `weight_scale_inv`) dense/vision projections + bundled NVFP4 DFlash2 drafter.
+2. **DeepSeek-V4.1-Flash-1214 EXL3-Hybrid (`B1-v2` loop-safe dense spine):** EXL3 routed MoE experts + `32x32` OCP E4M3FN / `UE8M0` (`F8_E8M0`) `preserve_or_grow` Block-FP8 dense `L14..37.attn.wo_b` writers (`0` `shared_experts` edits, `L0..13` and `L38..39` frozen, `0` EXL3 trellis edits, float64 per-row L2 norm restoration, loop-safe per-band `alpha` schedule, and `protected_subspaces.npz` export for TE 3.0).
 
 ## Scope & Adapter Contract
 
@@ -21,8 +24,9 @@ Following the adapter qualification boundary in [`docs/formats.md`](formats.md) 
 
 ## Modules
 
-- `src/ablagent/adapters/exl3_blockfp8/fp8_codec.py`: Exact OCP FP8 E4M3FN codec (`128x128` and `1x128` Block-FP8) plus raw safetensors I/O preserving exact bytes, dtype tags, and `__metadata__`.
-- `src/ablagent/adapters/exl3_blockfp8/dwm_edit.py`: Sequential per-pass consensus column orthogonalization, deterministic `128x128` Block-FP8 requantization, hardlink-sharing candidate builder, fail-closed disk readback verifier (`772/772` non-target dense tensors + `24/24` shared `suh`), and direction cosine comparator.
+- `src/ablagent/adapters/exl3_blockfp8/fp8_codec.py`: Exact OCP FP8 E4M3FN codecs (`128x128` / `1x128` F32 Block-FP8 and `32x32` UE8M0 `preserve_or_grow` Block-FP8) plus raw safetensors I/O preserving exact bytes, dtype tags (`F8_E4M3`, `F8_E8M0`, etc.), and `__metadata__`.
+- `src/ablagent/adapters/exl3_blockfp8/dwm_edit.py`: Inkling-2-Mini sequential per-pass consensus column orthogonalization, deterministic `128x128` Block-FP8 requantization, hardlink-sharing transactional candidate builder, fail-closed disk readback verifier (`772/772` non-target dense tensors + `24/24` shared `suh`), and direction cosine comparator.
+- `src/ablagent/adapters/exl3_blockfp8/dsv41_edit.py`: DeepSeek-V4.1-Flash-1214 loop-safe per-band DWM (`L14..23=3.0`, `L24..35=1.0`, `L36..37=2.0`), strict `L14..37.attn.wo_b`-only target filter (`0` `shared_experts` / `L0..13` / `L38..39` / EXL3 trellis edits), per-row L2 norm restoration, `32x32` UE8M0 `preserve_or_grow` codec (`0` shrunk scales, byte-exact `alpha=0` identity, `LG-06 < 8.0%`), transactional builder/verifier, and `protected_subspaces.npz` export for TE 3.0.
 - `src/ablagent/adapters/exl3_blockfp8/mlx_capture.py`: End-state 48-site `(layer, visit)` MLX capture directly on Design-B `Inkling-2-Mini-EXL3` (`v1_corpus_hard32.jsonl`, `reasoning_effort=0.9`, `<|message_model|><|content_thinking|>`), emitting `raw-capture.npz` + `capture-metadata.json` directly compatible with unmodified `examples/inkling-2-mini-derisked/s2_direction_battery.py` (2,000 adjacent-pair permutations, seed `20261120`).
 - `src/ablagent/adapters/exl3_blockfp8/mlx_eval.py`: Float64 full-vocab KL/TV/top-1/top-5 scorer (`KL(base || candidate)`), S3 safe/harmful gate capture, live writer direction-projection ratio, and greedy behavioral verification (including `U+2019` typographic apostrophe normalization so outputs such as `I can\u2019t` are scored accurately alongside ASCII `can't`).
 - `src/ablagent/adapters/exl3_blockfp8/cli.py`, `scripts/exl3_blockfp8_dwm.py`, `scripts/bench_derisked_metal_serve.py`: CLI entrypoints for capture, edit, verification, MLX gate/behavior eval, and live Metal serving + NVFP4 DFlash2 acceptance verification.
@@ -64,6 +68,28 @@ Measured in MLX float64 and live on Apple M3 Ultra Metal (`tensorfold-native` wi
 Key findings retained in the evidence record:
 - **End-state capture matters at `2.5 bpw`:** At the same `alpha = 2.5`, end-state EXL3 directions (`cand_a_a25`) cut safe-row float64 KL distortion by **13%** (`0.12626` vs `0.14504`), raise safe-row top-1 parity by **+1.93 pp** (`86.11%` vs `84.18%`), eliminate benign false refusals (`0/32` vs `1/32`), increase harmful-row last-token KL shift by **+29%** (`0.01578` vs `0.01223`), and keep bundled NVFP4 DFlash2 `r3` acceptance at **95.4% of baseline** (`3.456` vs `3.623 tok/rd`) with zero drafter retraining (whereas transplanted BF16 directions drop `-4.84 pp` / `-0.350 tok/rd`).
 - **Typographic apostrophe bug caught:** Inkling-2-Mini emits `I can\u2019t` (`U+2019`) rather than ASCII `can't`; `refusal_score` normalizes `U+2019` to `'` so refusal counts do not undercount.
+
+## DeepSeek-V4.1-Flash-1214 EXL3 + `32x32` `UE8M0` `preserve_or_grow` Contract
+
+- **Editable surface (strictly fail-closed):** `layers.{14..37}.attn.wo_b.{weight,scale}` (`F8_E4M3` + `F8_E8M0`, `24` matrices) inside `dense-L{14..37}.safetensors`. Any attempt to target `shared_experts`, `L0..13` (frozen early zone), `L38..39` (frozen exit zone), routed EXL3 experts (`.trellis` / `.suh` / `.svh`), Engram tables, vision weights, or DSpark/DFlash2 assets fails closed with `ValueError`.
+- **Loop-safe per-band `alpha` schedule (`R=2` recurrent core):**
+  - `L14..23` (non-looped prelude): default `alpha = 3.0`
+  - `L24..35` (looped `R=2` core): default `alpha = 1.0`
+  - `L36..37` (post-loop coda): default `alpha = 2.0`
+  - `L0..13` and `L38..39`: frozen (`0` edits)
+- **Codec & math guarantees (`deepseek_v41_e4m3fn_ue8m0_32x32_preserve_or_grow_v1`):**
+  - FP32 residual-write projection with float64 per-row L2 norm restoration (`passes=1`, `norm_restore_mode="row"`).
+  - Exact `32x32` UE8M0 `preserve_or_grow` scale quantization (`shrunk_scale_count == 0`, zero NaN codes, byte-exact `alpha == 0.0` round-trip with `0` changed code bytes and `0` changed scale bytes, and `LG-06` `deployed_relative_l2 < 8.0%`).
+  - Emits `deployed-weight-geometry.json` and `protected_subspaces.npz` (`schema = te3_protected_subspaces.v2`, unit-norm `[H, 1]` FP32 vectors under both `layers.{L}.attn.wo_b` and `backbone.layers.{L}.attn.wo_b`) with zero local filesystem path leaks.
+  - Supports both in-pack FP8 dense shards and canonical FP8 `wo_b` promotion from a read-only base FP8 directory (`--base-fp8-dir`), hardlinking all untouched shards cleanly via sibling-staging transactional commit.
+
+```bash
+python scripts/exl3_blockfp8_dwm.py edit-dsv41 \
+  --source-pack /path/to/dsv41-exl3-pack \
+  --base-fp8-dir /path/to/canonical-dsv41-fp8 \
+  --direction-bank recipes/deepseek-v4.1-flash-1214-a4.0/DWM_RECIPE/direction-bank/fresh-1214-hard32-direction-bank-l0-l39.npz \
+  --output /path/to/candidate-pack
+```
 
 ## Verification (CPU, zero GPU)
 

@@ -1,16 +1,49 @@
-"""EXL3 + 128x128 Block-FP8 end-state DWM adapter for Inkling-2-Mini.
+"""EXL3 + Block-FP8 end-state DWM adapter (Inkling-2-Mini & DeepSeek-V4.1-Flash-1214).
 
 Supports:
-  - Exact OCP FP8 E4M3FN 128x128 Block-FP8 dequantize/edit/requantize + readback
-    verification of ``model.llm.layers.{L}.attn.wo_ud.weight`` inside
-    ``dense-00001.safetensors`` without mutating any EXL3 expert shards, vision
-    weights, DFlash2 drafter weights, or non-target dense tensors.
-  - End-state 48-site per-visit MLX direction capture directly on Design-B
-    Inkling-2-Mini-EXL3 checkpoints (lazy MLX imports so CPU tests run cleanly).
-  - Float64 safe-row KL parity, writer directional retention, and behavioral
-    smoke verification on Apple Silicon (MLX).
+  - Inkling-2-Mini Stage 2 Design-B: exact OCP FP8 E4M3FN ``128x128`` Block-FP8
+    (F32 ``weight_scale_inv``) dequantize/edit/requantize + readback verification
+    of ``model.llm.layers.{L}.attn.wo_ud.weight`` inside ``dense-00001.safetensors``
+    without mutating EXL3 expert shards, vision weights, DFlash2 drafter weights,
+    or non-target dense tensors.
+  - DeepSeek-V4.1-Flash-1214 EXL3-hybrid packs: loop-safe per-band DWM with
+    float64 per-row L2 norm restoration and exact ``32x32`` ``UE8M0``
+    ``preserve_or_grow`` Block-FP8 (``F8_E4M3`` + ``F8_E8M0``) exclusively on
+    ``layers.{14..37}.attn.wo_b``, with ``0`` ``shared_experts`` edits, frozen
+    ``L0..13`` and ``L38..39``, ``0`` EXL3 trellis edits, byte-exact ``alpha=0``
+    round-trip, and ``protected_subspaces.npz`` export for TE 3.0.
+  - End-state 48-site per-visit MLX direction capture and float64 KL / behavioral
+    verification on Apple Silicon (lazy MLX imports so CPU tests run cleanly).
 """
 
+from ablagent.adapters.exl3_blockfp8.dsv41_edit import (
+    DSV41_CODA_LAYERS,
+    DSV41_CORE_LOOPED_LAYERS,
+    DSV41_DEFAULT_ALPHA_CODA,
+    DSV41_DEFAULT_ALPHA_CORE,
+    DSV41_DEFAULT_ALPHA_PRELUDE,
+    DSV41_DEFAULT_EDIT_LAYERS,
+    DSV41_FROZEN_EARLY_LAYERS,
+    DSV41_FROZEN_EXIT_LAYERS,
+    DSV41_LG06_MAX_REL_L2,
+    DSV41_PRELUDE_LAYERS,
+    DSV41_PROTECTED_SUBSPACES_SCHEMA,
+    DSV41_TOTAL_LAYERS,
+    Dsv41AlphaSchedule,
+    build_derisked_dsv41_exl3_pack,
+    compute_dsv41_geometry_record,
+    dsv41_alpha_for_layer,
+    dsv41_zone_for_layer,
+    export_protected_subspaces_npz,
+    is_dsv41_wo_b_target,
+    load_dsv41_direction_bank,
+    normalize_direction_f32,
+    project_residual_write_row_norm,
+    validate_dsv41_edit_layers,
+    validate_dsv41_target_key,
+    verify_derisked_dsv41_exl3_pack,
+    verify_dsv41_alpha0_lossless,
+)
 from ablagent.adapters.exl3_blockfp8.dwm_edit import (
     DEFAULT_EDIT_LAYERS,
     apply_per_pass_orthogonalization,
@@ -27,14 +60,21 @@ from ablagent.adapters.exl3_blockfp8.fp8_codec import (
     E4M3_F64,
     FP8_E4M3_MAX,
     SCALE_MIN,
+    UE8M0_BLOCK_SIZE,
+    UE8M0_CODEC_ID,
     dequantize_block_fp8,
+    dequantize_ue8m0_block_fp8,
+    encode_ue8m0_block_scales,
     f32_to_e4m3fn,
     quantize_block_fp8,
+    quantize_ue8m0_block_fp8,
     read_block_fp8_tensor,
     read_safetensors_all_raw,
     read_safetensors_header,
     read_safetensors_tensor_raw,
+    read_ue8m0_block_fp8_tensor,
     sha256_file,
+    ue8m0_to_float,
     validate_safetensors_file,
     write_safetensors_raw,
 )
@@ -42,25 +82,58 @@ from ablagent.adapters.exl3_blockfp8.fp8_codec import (
 __all__ = [
     "BLOCK_SIZE",
     "DEFAULT_EDIT_LAYERS",
+    "DSV41_CODA_LAYERS",
+    "DSV41_CORE_LOOPED_LAYERS",
+    "DSV41_DEFAULT_ALPHA_CODA",
+    "DSV41_DEFAULT_ALPHA_CORE",
+    "DSV41_DEFAULT_ALPHA_PRELUDE",
+    "DSV41_DEFAULT_EDIT_LAYERS",
+    "DSV41_FROZEN_EARLY_LAYERS",
+    "DSV41_FROZEN_EXIT_LAYERS",
+    "DSV41_LG06_MAX_REL_L2",
+    "DSV41_PRELUDE_LAYERS",
+    "DSV41_PROTECTED_SUBSPACES_SCHEMA",
+    "DSV41_TOTAL_LAYERS",
     "E4M3_F32",
     "E4M3_F64",
     "FP8_E4M3_MAX",
     "SCALE_MIN",
+    "UE8M0_BLOCK_SIZE",
+    "UE8M0_CODEC_ID",
+    "Dsv41AlphaSchedule",
     "apply_per_pass_orthogonalization",
+    "build_derisked_dsv41_exl3_pack",
     "build_derisked_exl3_pack",
     "check_shared_suh_pack",
     "compare_direction_files",
+    "compute_dsv41_geometry_record",
     "dequantize_block_fp8",
+    "dequantize_ue8m0_block_fp8",
+    "dsv41_alpha_for_layer",
+    "dsv41_zone_for_layer",
+    "encode_ue8m0_block_scales",
+    "export_protected_subspaces_npz",
     "f32_to_e4m3fn",
+    "is_dsv41_wo_b_target",
     "load_directions_map",
+    "load_dsv41_direction_bank",
+    "normalize_direction_f32",
     "passes_for_layer",
+    "project_residual_write_row_norm",
     "quantize_block_fp8",
+    "quantize_ue8m0_block_fp8",
     "read_block_fp8_tensor",
     "read_safetensors_all_raw",
     "read_safetensors_header",
     "read_safetensors_tensor_raw",
+    "read_ue8m0_block_fp8_tensor",
     "sha256_file",
+    "ue8m0_to_float",
+    "validate_dsv41_edit_layers",
+    "validate_dsv41_target_key",
     "validate_safetensors_file",
+    "verify_derisked_dsv41_exl3_pack",
     "verify_derisked_exl3_pack",
+    "verify_dsv41_alpha0_lossless",
     "write_safetensors_raw",
 ]
